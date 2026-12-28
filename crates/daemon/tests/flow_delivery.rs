@@ -3720,3 +3720,951 @@ async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_da
     assert_eq!(restored_pair.pair_kind, storage::PairKind::LivePhoto);
     assert_eq!(restored_pair.pair_id, "group-restart-99");
 }
+
+// ---------------------------------------------------------------------------
+// #2480（TC-CORE-038 / TC-CORE-039 / TC-SOAK-018）：
+// 实盘内容核验、受限发布与高水位预留、单槽所有权收敛与 0018 零迁移坏件无损恢复
+// ---------------------------------------------------------------------------
+
+fn trusted_root_for_dir(
+    lib_root: &std::path::Path,
+    local_base: &std::path::Path,
+) -> daemon::layout::TrustedLibraryRoot {
+    std::fs::create_dir_all(lib_root.join(".ppf")).unwrap();
+    let id = daemon::layout::ensure_library_id(lib_root).unwrap();
+    daemon::layout::record_library_id(local_base, &id).unwrap();
+    daemon::layout::record_trusted_root_anchor(local_base, lib_root, &id).unwrap();
+    daemon::layout::TrustedLibraryRoot::open_verified(lib_root, local_base, &id).unwrap()
+}
+
+fn dir_regular_bytes(root: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            total += dir_regular_bytes(&path);
+        } else if ft.is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    total
+}
+
+async fn wait_for_flow_event(
+    rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+    expected_event: &str,
+    expected_seq: i64,
+) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for event {expected_event}"
+        );
+        let ev = tokio::time::timeout(deadline - now, rx.recv())
+            .await
+            .expect("event wait timed out")
+            .expect("event bus closed");
+        if ev["event"].as_str() == Some(expected_event)
+            && ev["data"]["queue_sequence"].as_i64() == Some(expected_seq)
+        {
+            return ev;
+        }
+    }
+}
+
+/// TC-CORE-038：0 字节 / 等长改写 / 同名目录占位下：
+/// - 无票据 `status` 遇已证坏件 completed 元组必须返 `"cancelled"`（严禁返 `"not_found"` 或假 `"completed"`）；
+/// - 保留 SQLite 历史 completed 行与原 `receipt_id`，零网络拉取；
+/// - 未知元组与异 `lease_token` 继续返 `"not_found"`；
+/// - 携带有效 `provider` 的新 `offer` 通过 CAS 重开、真实拉取、不破坏原占位并签发新回执。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_corrupt_completed_status_returns_cancelled_and_reoffer_recovers() {
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_node = provider_transport.node_id();
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let db = paired_db("epoch-2480", provider_node).await;
+    let (event_bus, _probe) = events::bus();
+    let mut event_rx = event_bus.subscribe();
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), &lib_root)
+        .with_trusted_root(trusted_root)
+        .with_events(event_bus);
+
+    for (idx, kind) in ["zero_bytes", "same_len_corrupt", "same_name_dir"]
+        .into_iter()
+        .enumerate()
+    {
+        let seq = (idx + 10) as u64;
+        let payload = format!(
+            "TC-CORE-038 intact payload case {idx} :: {}",
+            "X".repeat(256)
+        )
+        .into_bytes();
+        let hash = *blake3::hash(&payload).as_bytes();
+        let src = root.path().join(format!("src-{idx}.jpg"));
+        std::fs::write(&src, &payload).unwrap();
+        let ticket = provider_blobs.push(hash, &src).await.unwrap();
+
+        let mut offer1 = request(
+            "epoch-2480",
+            &format!("lease-v1-{idx}"),
+            hash,
+            ticket.clone(),
+        );
+        offer1.queue_sequence = seq;
+        offer1.file_name = format!("CORRUPT_{idx}.jpg");
+        offer1.size_bytes = payload.len() as i64;
+        delivery.offer(provider_node, &offer1).await.unwrap();
+        let ev1 = wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, seq as i64).await;
+        let old_rcpt = ev1["data"]["receipt"]["receipt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let orig_rel = db.get_asset(&hash).await.unwrap().unwrap().rel_path;
+        let orig_abs = lib_root.join(&orig_rel);
+        let mut corrupt_bytes = Vec::new();
+        match kind {
+            "zero_bytes" => std::fs::write(&orig_abs, b"").unwrap(),
+            "same_len_corrupt" => {
+                corrupt_bytes = payload.iter().map(|b| b ^ 0x5A).collect();
+                std::fs::write(&orig_abs, &corrupt_bytes).unwrap();
+            }
+            "same_name_dir" => {
+                std::fs::remove_file(&orig_abs).unwrap();
+                std::fs::create_dir_all(&orig_abs).unwrap();
+                std::fs::write(orig_abs.join("marker.txt"), b"keep-dir").unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        // 无票据 status 遇到已证坏件 completed 元组：必返 cancelled，不返 not_found / completed。
+        let status_corrupt = delivery
+            .status(
+                provider_node,
+                &tuple_ref("epoch-2480", &format!("lease-v1-{idx}"), seq),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            status_corrupt.state, "cancelled",
+            "{kind}: 已证坏件无票据 status 必须返回 cancelled 以触发旧端无损重提"
+        );
+        assert!(status_corrupt.receipt.is_none());
+        assert!(!status_corrupt.task_running);
+
+        // 历史 completed 行与原 receipt_id 在明确新 offer 到来前保持不变。
+        let stored_before = db
+            .flow_grant(&provider_node.0, "epoch-2480", seq as i64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_before.state, storage::FlowGrantState::Completed);
+        assert_eq!(stored_before.receipt_id.as_deref(), Some(old_rcpt.as_str()));
+
+        // 真未知元组与异 lease 仍返回 not_found。
+        assert_eq!(
+            delivery
+                .status(provider_node, &tuple_ref("epoch-2480", "wrong-lease", seq))
+                .await
+                .unwrap()
+                .state,
+            "not_found"
+        );
+        assert_eq!(
+            delivery
+                .status(provider_node, &tuple_ref("epoch-2480", "no-such", 9999))
+                .await
+                .unwrap()
+                .state,
+            "not_found"
+        );
+
+        // 携带新 provider 票据的明确 offer：CAS 重开拉取并补写到新候选名，签发新回执。
+        let mut offer2 = request("epoch-2480", &format!("lease-v2-{idx}"), hash, ticket);
+        offer2.queue_sequence = seq;
+        offer2.file_name = format!("CORRUPT_{idx}.jpg");
+        offer2.size_bytes = payload.len() as i64;
+        let reply2 = delivery.offer(provider_node, &offer2).await.unwrap();
+        assert_eq!(reply2.state, "active");
+
+        let ev2 = wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, seq as i64).await;
+        let new_rcpt = ev2["data"]["receipt"]["receipt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            new_rcpt, old_rcpt,
+            "{kind}: 重开补传后必须签发新 receipt_id"
+        );
+
+        let new_rel = db.get_asset(&hash).await.unwrap().unwrap().rel_path;
+        assert_ne!(new_rel, orig_rel, "{kind}: 不得覆盖原坏占位");
+        assert_eq!(
+            core_index::hash_file(&lib_root.join(&new_rel)).unwrap(),
+            hash
+        );
+        // 原坏占位一字未动。
+        match kind {
+            "zero_bytes" => assert_eq!(std::fs::read(&orig_abs).unwrap(), b""),
+            "same_len_corrupt" => assert_eq!(std::fs::read(&orig_abs).unwrap(), corrupt_bytes),
+            "same_name_dir" => {
+                assert!(orig_abs.is_dir());
+                assert_eq!(
+                    std::fs::read(orig_abs.join("marker.txt")).unwrap(),
+                    b"keep-dir"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// TC-CORE-038（禁用完成布尔缓存反证）：本进程验真成功后，磁盘原文件被外部等长改坏（甚至保持原 mtime），
+/// 再次调用 `status` 必须检出坏件并返 `cancelled`，严禁凭进程内布尔缓存重放假回执。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_no_verified_boolean_cache_detects_in_process_equal_length_corruption() {
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let peer = transport::NodeId([0x44; 32]);
+    let db = paired_db("epoch-nocache", peer).await;
+    let payload = b"in-process-no-boolean-cache-fixture-payload".to_vec();
+    let hash = *blake3::hash(&payload).as_bytes();
+    let rel_path = "originals/dev/nocache.jpg".to_string();
+    std::fs::create_dir_all(lib_root.join("originals/dev")).unwrap();
+    let file_abs = lib_root.join(&rel_path);
+    std::fs::write(&file_abs, &payload).unwrap();
+    let orig_mtime = std::fs::metadata(&file_abs).unwrap().modified().unwrap();
+
+    db.insert_asset(&Asset {
+        hash: hash.to_vec(),
+        rel_path: rel_path.clone(),
+        media_type: "image/jpeg".into(),
+        bytes: payload.len() as i64,
+        taken_at: Some(1),
+        width: None,
+        height: None,
+        src_device: peer.0.to_vec(),
+        added_at: 1,
+        thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
+    })
+    .await
+    .unwrap();
+
+    let t = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+        .await
+        .unwrap();
+    let blobs = Arc::new(Blobs::open(&t, &root.path().join("store")).await.unwrap());
+    let delivery = FlowDelivery::new(db, blobs, &lib_root).with_trusted_root(trusted_root);
+    let offer = request("epoch-nocache", "lease-1", hash, t.local_addr().to_string());
+    let first = delivery.offer(peer, &offer).await.unwrap();
+    assert_eq!(first.state, "completed");
+
+    // 首次 status 在本进程验真成功。
+    let s1 = delivery
+        .status(peer, &tuple_ref("epoch-nocache", "lease-1", 7))
+        .await
+        .unwrap();
+    assert_eq!(s1.state, "completed");
+    assert!(s1.receipt.is_some());
+
+    // 外部等长原地改坏并还原原 mtime。
+    let mut bad = payload.clone();
+    bad[0] ^= 0xFF;
+    std::fs::write(&file_abs, &bad).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file_abs)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    // 同进程再次查 status：严禁靠布尔缓存重放假回执，必返 cancelled。
+    let s2 = delivery
+        .status(peer, &tuple_ref("epoch-nocache", "lease-1", 7))
+        .await
+        .unwrap();
+    assert_eq!(
+        s2.state, "cancelled",
+        "外部等长改坏后同进程再查 status 绝不得重放假 completed 回执"
+    );
+    assert!(s2.receipt.is_none());
+}
+
+/// TC-CORE-038（单槽跨等待 `owner_gen` 复核）：
+/// 后台验盘 A 暂停在分块读取中 → `suspend` 取消 A 并等 A 退出 → 等待期间同 `lease` 新尝试 B 接管槽位 →
+/// A 退出后 `suspend` 重取槽锁发现 `owner_gen` 已推进，保守放弃对 B 的写入，B 零干扰顺利完成。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_suspend_awaiting_a_exit_does_not_interfere_with_b_takeover() {
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let peer = transport::NodeId([0x66; 32]);
+    let db = paired_db("epoch-race", peer).await;
+    // 600 KiB 跨 3 个 256 KiB 分块；把内联阈值压到 64 KiB 让它走后台 VerifyingCompleted。
+    let payload = vec![0x3Cu8; 600 * 1024];
+    let hash = *blake3::hash(&payload).as_bytes();
+    let rel_path = "originals/dev/big.bin".to_string();
+    std::fs::create_dir_all(lib_root.join("originals/dev")).unwrap();
+    std::fs::write(lib_root.join(&rel_path), &payload).unwrap();
+    db.insert_asset(&Asset {
+        hash: hash.to_vec(),
+        rel_path,
+        media_type: "image/jpeg".into(),
+        bytes: payload.len() as i64,
+        taken_at: Some(1),
+        width: None,
+        height: None,
+        src_device: peer.0.to_vec(),
+        added_at: 1,
+        thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
+    })
+    .await
+    .unwrap();
+
+    let t = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+        .await
+        .unwrap();
+    let blobs = Arc::new(Blobs::open(&t, &root.path().join("store")).await.unwrap());
+    let mut g = storage::FlowGrant {
+        node_id: peer.0.to_vec(),
+        queue_sequence: 7,
+        pairing_id: "epoch-race".into(),
+        lease_token: "lease-same".into(),
+        content_hash: hash.to_vec(),
+        file_name: "big.bin".into(),
+        media_type: "image/jpeg".into(),
+        provider: t.local_addr().to_string(),
+        state: storage::FlowGrantState::Active,
+        receipt_id: None,
+        source: "auto".into(),
+        pair_group_id: None,
+        pair_role: None,
+        pair_kind: None,
+        pair_primary_hash: None,
+    };
+    db.upsert_flow_grant(&g).await.unwrap();
+    assert!(db.complete_flow_grant(&g, "rcpt-orig-race").await.unwrap());
+    g.state = storage::FlowGrantState::Completed;
+    g.receipt_id = Some("rcpt-orig-race".into());
+
+    // 确定性同步门闩（零 sleep）：仅在第 1 次后台分块回调中挂起尝试 A，放行后尝试 B 畅通完成。
+    let a_entered = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (event_bus, _probe) = events::bus();
+    let mut event_rx = event_bus.subscribe();
+
+    let delivery = FlowDelivery::new(db, blobs, &lib_root)
+        .with_trusted_root(trusted_root)
+        .with_events(event_bus)
+        .with_inline_verify_max_bytes(64 * 1024)
+        .with_verify_chunk_hook({
+            let a_entered = Arc::clone(&a_entered);
+            let release_a = Arc::clone(&release_a);
+            let hit_count = Arc::clone(&hit_count);
+            move |_chunk_bytes| {
+                if hit_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    a_entered.notify_waiters();
+                    let (lock, cv) = &*release_a;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cv.wait(ready).unwrap();
+                    }
+                }
+            }
+        });
+
+    let tuple = tuple_ref("epoch-race", "lease-same", 7);
+    // 1) 启动后台验盘 A（StatusOnly）。
+    let a_entered_wait = a_entered.notified();
+    let st = delivery.status(peer, &tuple).await.unwrap();
+    assert_eq!(st.state, "active");
+    assert!(st.task_running);
+    a_entered_wait.await;
+
+    // 2) 并发发起 suspend（取消 A 并阻塞等待 A 退出）。
+    let suspend_task = {
+        let d = delivery.clone();
+        let tuple = tuple.clone();
+        tokio::spawn(async move { d.suspend(peer, &tuple).await })
+    };
+    // 推进事件循环确保 suspend 已进入等待 A 退出。
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // 3) 同一 lease 的新尝试 B（offer）到来并预约接管槽位，阻塞等待 A 退出。
+    let offer_b = request("epoch-race", "lease-same", hash, t.local_addr().to_string());
+    let b_task = {
+        let d = delivery.clone();
+        tokio::spawn(async move { d.offer(peer, &offer_b).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // 4) 放行 A 的分块读取：A 立即察觉取消退出 → B 接管槽位并完成验真重绑 → suspend 复核 owner_gen 失配，零干扰 B。
+    {
+        let (lock, cv) = &*release_a;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    suspend_task.await.unwrap().unwrap();
+    let b_reply = b_task.await.unwrap().unwrap();
+    assert_eq!(b_reply.state, "active");
+
+    let ev = wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, 7).await;
+    assert_eq!(
+        ev["data"]["receipt"]["receipt_id"].as_str(),
+        Some("rcpt-orig-race"),
+        "B 接管后必须不受迟到 suspend 干扰并顺利保留原 receipt_id 完成重绑"
+    );
+}
+
+/// TC-CORE-038（取消与首次不可逆文件发布争抢）：
+/// 取消赢在 `enter_commit` 之前 ⇒ 0 文件落盘、0 索引行、暂存件回收。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_cancel_winning_before_first_publish_writes_zero_files() {
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_node = provider_transport.node_id();
+
+    let payload = b"cancel-before-first-publish-payload".to_vec();
+    let hash = *blake3::hash(&payload).as_bytes();
+    let src = root.path().join("src.jpg");
+    std::fs::write(&src, &payload).unwrap();
+    let ticket = provider_blobs.push(hash, &src).await.unwrap();
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let db = paired_db("epoch-cancel-race", provider_node).await;
+
+    let reached_gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs, &lib_root)
+        .with_trusted_root(trusted_root)
+        .with_pre_commit_hook({
+            let reached = Arc::clone(&reached_gate);
+            let release = Arc::clone(&release_gate);
+            move || {
+                let reached = Arc::clone(&reached);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    let wait = release.notified();
+                    reached.notify_waiters();
+                    wait.await;
+                })
+            }
+        });
+
+    let offer = request("epoch-cancel-race", "lease-cancel", hash, ticket);
+    let reached_wait = reached_gate.notified();
+    delivery.offer(provider_node, &offer).await.unwrap();
+    reached_wait.await;
+
+    // 任务停在首次发布前的 pre_commit_hook：此时发起 cancel_by_tuple 并放行门闩。
+    let cancel_task = {
+        let d = delivery.clone();
+        tokio::spawn(async move {
+            d.cancel_by_tuple(
+                provider_node,
+                &tuple_ref("epoch-cancel-race", "lease-cancel", 7),
+            )
+            .await
+        })
+    };
+    // 确定性等待 cancel_by_tuple 完成单槽取消标记并把 DB 置为 Cancelled（它正等待后台任务退出），
+    // 再放行 pre_commit_hook，验证 enter_commit 拦截并做到 0 落盘、0 写库。
+    while db
+        .flow_grant(&provider_node.0, "epoch-cancel-race", 7)
+        .await
+        .unwrap()
+        .is_none_or(|g| g.state != storage::FlowGrantState::Cancelled)
+    {
+        tokio::task::yield_now().await;
+    }
+    release_gate.notify_waiters();
+    cancel_task.await.unwrap().unwrap();
+
+    assert!(
+        !lib_root.join("originals").exists(),
+        "取消赢在首次发布前必须 0 落盘"
+    );
+    assert_eq!(db.count_assets().await.unwrap(), 0);
+    assert_eq!(
+        dir_regular_bytes(&lib_root.join(".ppf/flow-staging")),
+        0,
+        "取消退出必须回收本尝试暂存件"
+    );
+}
+
+/// TC-CORE-038（重启后 durable `active` 续拉 vs 已证坏 `completed` 等明确 `offer` 严格区分）。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_restart_distinguishes_durable_active_from_corrupt_completed() {
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_node = provider_transport.node_id();
+
+    let p_active = b"durable-active-item-after-restart".to_vec();
+    let h_active = *blake3::hash(&p_active).as_bytes();
+    let src_active = root.path().join("active.jpg");
+    std::fs::write(&src_active, &p_active).unwrap();
+    let ticket_active = provider_blobs.push(h_active, &src_active).await.unwrap();
+
+    let p_corrupt = b"corrupt-completed-item-after-restart".to_vec();
+    let h_corrupt = *blake3::hash(&p_corrupt).as_bytes();
+    std::fs::create_dir_all(lib_root.join("originals/dev")).unwrap();
+    std::fs::write(lib_root.join("originals/dev/bad.jpg"), b"").unwrap(); // 0 字节坏件
+
+    let db = paired_db("epoch-restart-sep", provider_node).await;
+    db.insert_asset(&Asset {
+        hash: h_corrupt.to_vec(),
+        rel_path: "originals/dev/bad.jpg".into(),
+        media_type: "image/jpeg".into(),
+        bytes: p_corrupt.len() as i64,
+        taken_at: Some(1),
+        width: None,
+        height: None,
+        src_device: provider_node.0.to_vec(),
+        added_at: 1,
+        thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
+    })
+    .await
+    .unwrap();
+
+    // 持久行 1：崩溃遗留 durable active（带有效 provider）
+    db.upsert_flow_grant(&storage::FlowGrant {
+        node_id: provider_node.0.to_vec(),
+        queue_sequence: 101,
+        pairing_id: "epoch-restart-sep".into(),
+        lease_token: "lease-active-101".into(),
+        content_hash: h_active.to_vec(),
+        file_name: "active.jpg".into(),
+        media_type: "image/jpeg".into(),
+        provider: ticket_active,
+        state: storage::FlowGrantState::Active,
+        receipt_id: None,
+        source: "auto".into(),
+        pair_group_id: None,
+        pair_role: None,
+        pair_kind: None,
+        pair_primary_hash: None,
+    })
+    .await
+    .unwrap();
+
+    // 持久行 2：已证坏件的历史 completed
+    let g_comp = storage::FlowGrant {
+        node_id: provider_node.0.to_vec(),
+        queue_sequence: 102,
+        pairing_id: "epoch-restart-sep".into(),
+        lease_token: "lease-done".into(),
+        content_hash: h_corrupt.to_vec(),
+        file_name: "bad.jpg".into(),
+        media_type: "image/jpeg".into(),
+        provider: provider_transport.local_addr().to_string(),
+        state: storage::FlowGrantState::Active,
+        receipt_id: None,
+        source: "auto".into(),
+        pair_group_id: None,
+        pair_role: None,
+        pair_kind: None,
+        pair_primary_hash: None,
+    };
+    db.upsert_flow_grant(&g_comp).await.unwrap();
+    assert!(db
+        .complete_flow_grant(&g_comp, "rcpt-bad-102")
+        .await
+        .unwrap());
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let (event_bus, _probe) = events::bus();
+    let mut event_rx = event_bus.subscribe();
+    let restarted = FlowDelivery::new(db.clone(), receiver_blobs.clone(), &lib_root)
+        .with_trusted_root(trusted_root)
+        .with_events(event_bus);
+
+    // 1) durable active：status 自动续拉并收敛到 completed。
+    let r_active = restarted
+        .status(
+            provider_node,
+            &tuple_ref("epoch-restart-sep", "lease-active-101", 101),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_active.state, "active");
+    assert!(r_active.task_running);
+    let ev = wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, 101).await;
+    assert_eq!(
+        ev["data"]["receipt"]["content_hash"].as_str(),
+        Some(hex::encode(h_active).as_str())
+    );
+
+    // 2) 已证坏 completed：status 返 cancelled，不自拉、不改历史 completed 行。
+    let r_corrupt = restarted
+        .status(
+            provider_node,
+            &tuple_ref("epoch-restart-sep", "lease-done", 102),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_corrupt.state, "cancelled");
+    assert!(!r_corrupt.task_running);
+    assert_eq!(receiver_blobs.local_bytes(h_corrupt).await.unwrap(), 0);
+    assert_eq!(
+        db.flow_grant(&provider_node.0, "epoch-restart-sep", 102)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        storage::FlowGrantState::Completed
+    );
+}
+
+/// TC-CORE-039（复制回退同卷高水位预算 + 并发预留防双算 + 稳态 1x 核对）。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_039_copy_fallback_high_watermark_and_concurrent_volume_reservation() {
+    use daemon::flow_delivery::SPACE_RESERVE_BYTES;
+
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_node = provider_transport.node_id();
+
+    let payload1 = vec![0x11u8; 2 * 1024 * 1024]; // 2 MiB
+    let hash1 = *blake3::hash(&payload1).as_bytes();
+    let src1 = root.path().join("p1.bin");
+    std::fs::write(&src1, &payload1).unwrap();
+    let ticket1 = provider_blobs.push(hash1, &src1).await.unwrap();
+
+    let payload2 = vec![0x22u8; 2 * 1024 * 1024]; // 2 MiB
+    let hash2 = *blake3::hash(&payload2).as_bytes();
+    let src2 = root.path().join("p2.bin");
+    std::fs::write(&src2, &payload2).unwrap();
+    let ticket2 = provider_blobs.push(hash2, &src2).await.unwrap();
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let db = paired_db("epoch-vol", provider_node).await;
+    let size = payload1.len() as u64;
+
+    // 1) 仅够 blob + export（2 * size + 256 MiB），不够复制回退（3 * size + 256 MiB）⇒ 必须拒绝。
+    let tight_delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), &lib_root)
+        .with_trusted_root(trusted_root.clone())
+        .with_force_copy_fallback_budget(true)
+        .with_volume_id_probe(|_| Some(777))
+        .with_free_space_probe(move |_| Some(2 * size + SPACE_RESERVE_BYTES));
+    let mut offer_tight = request("epoch-vol", "lease-tight", hash1, ticket1.clone());
+    offer_tight.queue_sequence = 1;
+    offer_tight.size_bytes = size as i64;
+    let err = tight_delivery
+        .offer(provider_node, &offer_tight)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DeliveryError::InsufficientSpace { .. }),
+        "复制回退同卷仅够导出不够复制时必拒，实得 {err:?}"
+    );
+    assert_eq!(tight_delivery.reserved_volume_bytes(&lib_root), 0);
+
+    // 2) 刚好够 1 份复制回退（3 * size + 256 MiB），不够 2 份并发：
+    //    Offer 1 占位中 → Offer 2 扣除预留后被拒（绝不双算）→ Offer 1 结案释放预留 → Offer 2 成功。
+    let paused = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (event_bus, _probe) = events::bus();
+    let mut event_rx = event_bus.subscribe();
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), &lib_root)
+        .with_trusted_root(trusted_root)
+        .with_events(event_bus)
+        .with_force_copy_fallback_budget(true)
+        .with_volume_id_probe(|_| Some(777))
+        .with_free_space_probe(move |_| Some(3 * size + SPACE_RESERVE_BYTES))
+        .with_fetch_stage_hook({
+            let paused = Arc::clone(&paused);
+            let release = Arc::clone(&release);
+            let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            move |stage| {
+                let paused = Arc::clone(&paused);
+                let release = Arc::clone(&release);
+                let once = Arc::clone(&once);
+                Box::pin(async move {
+                    if stage == FetchStage::Verified
+                        && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let wait = release.notified();
+                        paused.notify_waiters();
+                        wait.await;
+                    }
+                })
+            }
+        });
+
+    let mut offer1 = request("epoch-vol", "lease-1", hash1, ticket1);
+    offer1.queue_sequence = 2;
+    offer1.size_bytes = size as i64;
+    let paused_wait = paused.notified();
+    assert_eq!(
+        delivery.offer(provider_node, &offer1).await.unwrap().state,
+        "active"
+    );
+    paused_wait.await;
+    assert_eq!(delivery.reserved_volume_bytes(&lib_root), 3 * size);
+
+    // 并发 Offer 2 争抢同卷容量 ⇒ 扣除 Offer 1 预留后必报 InsufficientSpace。
+    let mut offer2 = request("epoch-vol", "lease-2", hash2, ticket2);
+    offer2.queue_sequence = 3;
+    offer2.size_bytes = size as i64;
+    let err2 = delivery.offer(provider_node, &offer2).await.unwrap_err();
+    assert!(
+        matches!(err2, DeliveryError::InsufficientSpace { .. }),
+        "并发同卷预留必须防双算，实得 {err2:?}"
+    );
+
+    // 放行 Offer 1 结案：预留自动归零，稳态占盘严格 1x（无 staging / 隐藏临时件残留）。
+    release.notify_waiters();
+    wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, 2).await;
+    assert_eq!(delivery.reserved_volume_bytes(&lib_root), 0);
+    assert_eq!(
+        dir_regular_bytes(&lib_root.join(".ppf/flow-staging")),
+        0,
+        "稳态 flow-staging 必须清零"
+    );
+    assert_eq!(
+        dir_regular_bytes(&lib_root.join("originals")),
+        size,
+        "稳态 originals 占盘必须严格等于原图字节（1x）"
+    );
+
+    // 预留归还后 Offer 2 现在可以顺利受理并完成。
+    assert_eq!(
+        delivery.offer(provider_node, &offer2).await.unwrap().state,
+        "active"
+    );
+    wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, 3).await;
+    assert_eq!(delivery.reserved_volume_bytes(&lib_root), 0);
+    assert_eq!(dir_regular_bytes(&lib_root.join("originals")), 2 * size);
+}
+
+/// TC-SOAK-018：健康完好副本零网络重传正例（原 `receipt_id` 不变）、内联并发信号量满额非阻塞转后台、
+/// 以及多设备同 hash 并发 `offer` 收敛且稳态严格 1x。
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_soak_018_healthy_zero_retransmit_rebind_semaphore_spill_and_multi_device_dedup() {
+    let root = tempdir().unwrap();
+    let lib_root = root.path().join("library");
+    let local_base = root.path().join("local");
+    let trusted_root = trusted_root_for_dir(&lib_root, &local_base);
+
+    let peer_a = transport::NodeId([0xA1; 32]);
+    let peer_b = transport::NodeId([0xB2; 32]);
+    let db = paired_db("epoch-a", peer_a).await;
+    pair(&db, &peer_b.0, "epoch-b").await;
+
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+
+    let payload = b"TC-SOAK-018 healthy intact photo bytes".to_vec();
+    let hash = *blake3::hash(&payload).as_bytes();
+    let src = root.path().join("healthy.jpg");
+    std::fs::write(&src, &payload).unwrap();
+    let ticket = provider_blobs.push(hash, &src).await.unwrap();
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let (event_bus, _probe) = events::bus();
+    let mut event_rx = event_bus.subscribe();
+    let sem = Arc::new(tokio::sync::Semaphore::new(
+        core_index::INLINE_DURABLE_VERIFY_CONCURRENCY,
+    ));
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), &lib_root)
+        .with_trusted_root(trusted_root)
+        .with_events(event_bus)
+        .with_inline_verify_semaphore(Arc::clone(&sem));
+
+    // 1) 设备 A 首次拉取完成。
+    let mut offer_a1 = request("epoch-a", "lease-a1", hash, ticket.clone());
+    offer_a1.queue_sequence = 1;
+    delivery.offer(peer_a, &offer_a1).await.unwrap();
+    let ev_a1 = wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, 1).await;
+    let orig_rcpt = ev_a1["data"]["receipt"]["receipt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 清掉 flow-blobs 模拟重启后全新接收仓，验证后续重绑与跨设备去重 0 字节网络重传。
+    let receiver_transport_2 =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs_2 = Arc::new(
+        Blobs::open(&receiver_transport_2, &root.path().join("receiver-store-2"))
+            .await
+            .unwrap(),
+    );
+    let delivery2 = FlowDelivery::new(db.clone(), receiver_blobs_2.clone(), &lib_root)
+        .with_inline_verify_semaphore(Arc::clone(&sem));
+
+    // 2) 设备 A 用新 lease 重绑：必须保留原 receipt_id 且 0 字节网络重传。
+    let mut offer_a2 = request("epoch-a", "lease-a2", hash, ticket.clone());
+    offer_a2.queue_sequence = 1;
+    let rebind = delivery2.offer(peer_a, &offer_a2).await.unwrap();
+    assert_eq!(rebind.state, "completed");
+    assert_eq!(
+        rebind.receipt.as_ref().unwrap().receipt_id,
+        orig_rcpt,
+        "健康重绑必须保留原 receipt_id"
+    );
+    assert_eq!(receiver_blobs_2.local_bytes(hash).await.unwrap(), 0);
+
+    // 3) 设备 B 上传同 hash：零网络重传，登记双设备 asset_source，磁盘仍仅 1 份正本（1x）。
+    let mut offer_b = request("epoch-b", "lease-b1", hash, ticket.clone());
+    offer_b.queue_sequence = 2;
+    let dedup_b = delivery2.offer(peer_b, &offer_b).await.unwrap();
+    assert_eq!(dedup_b.state, "completed");
+    assert_eq!(receiver_blobs_2.local_bytes(hash).await.unwrap(), 0);
+    assert_eq!(db.list_asset_sources(&hash).await.unwrap().len(), 2);
+    assert_eq!(
+        dir_regular_bytes(&lib_root.join("originals")),
+        payload.len() as u64,
+        "双设备去重后稳态磁盘仍严格 1x"
+    );
+
+    // 4) 占满全部 4 张内联信号量许可：控制面非阻塞立即转后台（返 active, task_running=true），绝不排队卡死。
+    let _held_permits: Vec<_> = (0..core_index::INLINE_DURABLE_VERIFY_CONCURRENCY)
+        .map(|_| Arc::clone(&sem).try_acquire_owned().unwrap())
+        .collect();
+    let spill_reply = delivery2
+        .status(peer_a, &tuple_ref("epoch-a", "lease-a2", 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        spill_reply.state, "active",
+        "Semaphore(4) 满额必须立即转后台而非阻塞控制面"
+    );
+    drop(_held_permits);
+    // 后台验盘无阻塞收敛后（驱动单次移交），后续 status 返 completed。
+    let mut converged = false;
+    for _ in 0..200 {
+        let r = delivery2
+            .status(peer_a, &tuple_ref("epoch-a", "lease-a2", 1))
+            .await
+            .unwrap();
+        if r.state == "completed" {
+            assert_eq!(r.receipt.unwrap().receipt_id, orig_rcpt);
+            converged = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(converged, "后台转出验盘必须收敛并交出原回执");
+}

@@ -815,3 +815,616 @@ async fn extensionless_staged_files_record_rotated_dimensions_and_video_duration
         (Some(1080), Some(1920), Some(4_321))
     );
 }
+
+// ---------------------------------------------------------------------------
+// #2480（TC-CORE-038 / TC-CORE-039）：实盘内容核验、受限发布门闩与前置期望哈希
+// ---------------------------------------------------------------------------
+
+fn stage_confined_file(
+    pinned: &platform::PinnedLibraryRoot,
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> (
+    platform::ConfinedDirHandle,
+    fs::File,
+    platform::PhysicalFileId,
+    std::path::PathBuf,
+) {
+    let (staged_dir, _) = pinned
+        .open_or_create_confined_dir(".ppf/flow-staging")
+        .unwrap();
+    let abs = root.join(".ppf/flow-staging").join(name);
+    fs::write(&abs, bytes).unwrap();
+    let (file, stat) = staged_dir.open_regular_file(name).unwrap();
+    (staged_dir, file, stat.identity, abs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_corrupt_placeholders_never_dedup_and_stay_untouched() {
+    let (dir, db, ing) = setup().await;
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let pinned = platform::PinnedLibraryRoot::open(&root).unwrap();
+
+    // 1) 0 字节坏件、等长改写坏件、同名目录占位三种损坏形态均不得被误判为 durable，
+    //    补写时原占位一字不动，另名原子发布并晋升 asset.rel_path。
+    for (idx, kind) in ["zero_bytes", "same_len_corrupt", "same_name_dir"]
+        .into_iter()
+        .enumerate()
+    {
+        let content = jpeg_with_exif(&format!("2024:05:0{} 08:00:00", idx + 1));
+        let hash = blake3_of(&content);
+        let file_name = format!("IMG_CORRUPT_{idx}.jpg");
+
+        let (sd, sf, sid, abs) =
+            stage_confined_file(&pinned, &root, &format!("stage-init-{idx}"), &content);
+        let IngestOutcome::New(orig_rel) = ing
+            .ingest_flow_expected_with_pair(
+                &pinned,
+                &sd,
+                &format!("stage-init-{idx}"),
+                sf,
+                sid,
+                hash,
+                &IncomingFile {
+                    src_path: abs,
+                    file_name: file_name.clone(),
+                    media_type: "image/jpeg".into(),
+                    src_device: DEV_A.to_vec(),
+                    capture_at_ms_hint: None,
+                },
+                &core_index::SourceHint::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("initial ingest must be New");
+        };
+
+        let orig_abs = root.join(&orig_rel);
+        let mut expected_corrupt_bytes = Vec::new();
+        match kind {
+            "zero_bytes" => {
+                fs::write(&orig_abs, b"").unwrap();
+            }
+            "same_len_corrupt" => {
+                expected_corrupt_bytes = content.iter().map(|b| b ^ 0xFF).collect();
+                assert_eq!(expected_corrupt_bytes.len(), content.len());
+                fs::write(&orig_abs, &expected_corrupt_bytes).unwrap();
+            }
+            "same_name_dir" => {
+                fs::remove_file(&orig_abs).unwrap();
+                fs::create_dir_all(&orig_abs).unwrap();
+                fs::write(orig_abs.join("keep.txt"), b"user-dir-content").unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            !ing.has_durable_copy(&hash).await.unwrap(),
+            "{kind}: 损坏占位绝不得被判为 durable copy"
+        );
+
+        let (sd2, sf2, sid2, abs2) =
+            stage_confined_file(&pinned, &root, &format!("stage-reup-{idx}"), &content);
+        let outcome = ing
+            .ingest_flow_expected_with_pair(
+                &pinned,
+                &sd2,
+                &format!("stage-reup-{idx}"),
+                sf2,
+                sid2,
+                hash,
+                &IncomingFile {
+                    src_path: abs2.clone(),
+                    file_name: file_name.clone(),
+                    media_type: "image/jpeg".into(),
+                    src_device: DEV_A.to_vec(),
+                    capture_at_ms_hint: None,
+                },
+                &core_index::SourceHint::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let IngestOutcome::Moved(new_rel) = outcome else {
+            panic!("{kind}: 补写必须返回 Moved(new_rel)，实得 {outcome:?}");
+        };
+        assert_ne!(new_rel, orig_rel, "{kind}: 必须落到新候选名而非覆盖原占位");
+        assert!(!abs2.exists(), "{kind}: 本尝试暂存件必须按物理身份清掉");
+        assert_eq!(
+            core_index::hash_file(&root.join(&new_rel)).unwrap(),
+            hash,
+            "{kind}: 新落盘正本内容必须与源一致"
+        );
+        assert_eq!(
+            db.get_asset(&hash).await.unwrap().unwrap().rel_path,
+            new_rel
+        );
+
+        // 原坏占位一字未动。
+        match kind {
+            "zero_bytes" => assert_eq!(fs::read(&orig_abs).unwrap(), b""),
+            "same_len_corrupt" => assert_eq!(fs::read(&orig_abs).unwrap(), expected_corrupt_bytes),
+            "same_name_dir" => {
+                assert!(orig_abs.is_dir());
+                assert_eq!(
+                    fs::read(orig_abs.join("keep.txt")).unwrap(),
+                    b"user-dir-content"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 2) 完好原件：has_durable_copy == true，重复入库返回 Duplicate 且不写第二份正本。
+    let intact = jpeg_with_exif("2024:05:09 09:00:00");
+    let intact_hash = blake3_of(&intact);
+    let (sd_i, sf_i, sid_i, abs_i) = stage_confined_file(&pinned, &root, "stage-intact-1", &intact);
+    let IngestOutcome::New(intact_rel) = ing
+        .ingest_flow_expected_with_pair(
+            &pinned,
+            &sd_i,
+            "stage-intact-1",
+            sf_i,
+            sid_i,
+            intact_hash,
+            &IncomingFile {
+                src_path: abs_i,
+                file_name: "IMG_INTACT.jpg".into(),
+                media_type: "image/jpeg".into(),
+                src_device: DEV_A.to_vec(),
+                capture_at_ms_hint: None,
+            },
+            &core_index::SourceHint::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("intact initial must be New");
+    };
+    assert!(ing.has_durable_copy(&intact_hash).await.unwrap());
+    let (sd_i2, sf_i2, sid_i2, abs_i2) =
+        stage_confined_file(&pinned, &root, "stage-intact-2", &intact);
+    let dup = ing
+        .ingest_flow_expected_with_pair(
+            &pinned,
+            &sd_i2,
+            "stage-intact-2",
+            sf_i2,
+            sid_i2,
+            intact_hash,
+            &IncomingFile {
+                src_path: abs_i2.clone(),
+                file_name: "IMG_INTACT.jpg".into(),
+                media_type: "image/jpeg".into(),
+                src_device: DEV_A.to_vec(),
+                capture_at_ms_hint: None,
+            },
+            &core_index::SourceHint::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup, IngestOutcome::Duplicate);
+    assert!(!abs_i2.exists(), "Duplicate 同样须清理本次暂存件");
+    assert_eq!(
+        db.get_asset(&intact_hash).await.unwrap().unwrap().rel_path,
+        intact_rel
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_038_staged_hash_mismatch_has_zero_side_effects() {
+    let (dir, db, ing) = setup().await;
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let pinned = platform::PinnedLibraryRoot::open(&root).unwrap();
+
+    let payload = jpeg_with_exif("2024:06:10 10:00:00");
+    let wrong_expected = [0xEE; 32];
+    let (sd, sf, sid, abs) = stage_confined_file(&pinned, &root, "stage-mismatch", &payload);
+    // 旁路放置另一尝试的无关暂存件，证明失配清理绝不误删他人文件。
+    let bystander = root.join(".ppf/flow-staging/bystander-other");
+    fs::write(&bystander, b"do-not-touch").unwrap();
+
+    let err = ing
+        .ingest_flow_expected_with_pair(
+            &pinned,
+            &sd,
+            "stage-mismatch",
+            sf,
+            sid,
+            wrong_expected,
+            &IncomingFile {
+                src_path: abs.clone(),
+                file_name: "IMG_MISMATCH.jpg".into(),
+                media_type: "image/jpeg".into(),
+                src_device: DEV_A.to_vec(),
+                capture_at_ms_hint: None,
+            },
+            &core_index::SourceHint {
+                source_kind: Some("library".into()),
+                source_album: Some("ShouldNotExist".into()),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, core_index::IndexError::HashMismatch { .. }),
+        "expected HashMismatch, got {err:?}"
+    );
+    assert!(
+        !root.join("originals").exists(),
+        "哈希失配前严禁创建任何 originals 目标目录"
+    );
+    assert!(!abs.exists(), "本尝试失配暂存件必须按物理身份回收");
+    assert_eq!(fs::read(&bystander).unwrap(), b"do-not-touch");
+    assert_eq!(db.count_assets().await.unwrap(), 0);
+    assert!(db.list_albums().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_039_publish_gates_temp_swap_parent_move_and_dir_fsync_failure() {
+    use std::sync::Arc;
+
+    // 1) 同父目录替换临时名：发布前外人把 tmp_name 换成别的文件 → 必拒、0 发布、0 写库、外人文件不误删。
+    {
+        let (dir, db, ing) = setup().await;
+        let root = dir.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let pinned = platform::PinnedLibraryRoot::open(&root).unwrap();
+        let payload = jpeg_with_exif("2024:07:01 10:00:00");
+        let hash = blake3_of(&payload);
+        let (sd, sf, sid, abs) = stage_confined_file(&pinned, &root, "stage-swap", &payload);
+
+        let root_clone = root.clone();
+        let hooks = core_index::PublishTestHooks {
+            force_copy_fallback: true,
+            before_rename: Some(Arc::new(move |dir_rel, tmp_name, _cand| {
+                let target_dir = root_clone.join(dir_rel);
+                let foreign = target_dir.join("foreign-swap.bin");
+                fs::write(&foreign, b"attacker-bytes").unwrap();
+                fs::rename(&foreign, target_dir.join(tmp_name)).unwrap();
+            })),
+            before_dir_fsync: None,
+            before_copy_reserve: None,
+        };
+        let res = ing
+            .ingest_flow_expected_with_pair(
+                &pinned,
+                &sd,
+                "stage-swap",
+                sf,
+                sid,
+                hash,
+                &IncomingFile {
+                    src_path: abs,
+                    file_name: "IMG_SWAP.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    src_device: DEV_A.to_vec(),
+                    capture_at_ms_hint: None,
+                },
+                &core_index::SourceHint::default(),
+                None,
+                Some(&hooks),
+            )
+            .await;
+        assert!(res.is_err(), "同父目录替换临时名必须拒绝发布");
+        assert_eq!(db.count_assets().await.unwrap(), 0);
+        let month_dir = root.join(format!("originals/{DEV_DIR_A}/2024/07"));
+        assert!(
+            !month_dir.join("IMG_SWAP.jpg").exists(),
+            "绝不得把被替换的临时文件发布为正式名"
+        );
+    }
+
+    // 2) 发布前移动持有目录：严禁登记错路径、严禁留残余发布件。
+    {
+        let (dir, db, ing) = setup().await;
+        let root = dir.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let pinned = platform::PinnedLibraryRoot::open(&root).unwrap();
+        let payload = jpeg_with_exif("2024:07:02 10:00:00");
+        let hash = blake3_of(&payload);
+        let (sd, sf, sid, abs) = stage_confined_file(&pinned, &root, "stage-move", &payload);
+
+        let root_clone = root.clone();
+        let moved_to = dir.path().join("moved-parent-elsewhere");
+        let moved_clone = moved_to.clone();
+        let root_clone2 = root.clone();
+        let moved_clone2 = moved_to.clone();
+        let hooks = core_index::PublishTestHooks {
+            force_copy_fallback: true,
+            before_rename: Some(Arc::new(move |dir_rel, _tmp_name, _cand| {
+                let target_dir = root_clone.join(dir_rel);
+                if target_dir.exists() && !moved_clone.exists() {
+                    let _ = fs::rename(&target_dir, &moved_clone);
+                }
+            })),
+            before_dir_fsync: Some(Arc::new(move |published_rel| {
+                // Windows NTFS 在子临时文件句柄仍打开时拒绝移动父目录；
+                // 此处临时写句柄刚释放、持有目录句柄仍在时补移父目录，验证可信根复核与按句柄回滚。
+                if !moved_clone2.exists() {
+                    if let Some((dir_rel, _)) = published_rel.rsplit_once('/') {
+                        let target_dir = root_clone2.join(dir_rel);
+                        if target_dir.exists() {
+                            fs::rename(&target_dir, &moved_clone2)?;
+                        }
+                    }
+                }
+                Ok(())
+            })),
+            before_copy_reserve: None,
+        };
+        let res = ing
+            .ingest_flow_expected_with_pair(
+                &pinned,
+                &sd,
+                "stage-move",
+                sf,
+                sid,
+                hash,
+                &IncomingFile {
+                    src_path: abs,
+                    file_name: "IMG_MOVED_DIR.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    src_device: DEV_A.to_vec(),
+                    capture_at_ms_hint: None,
+                },
+                &core_index::SourceHint::default(),
+                None,
+                Some(&hooks),
+            )
+            .await;
+        assert!(moved_to.exists(), "测试必须实际移走持有目录，避免假绿");
+        assert!(res.is_err(), "发布前移动持有目录必须被可信根复核拦截");
+        assert_eq!(db.count_assets().await.unwrap(), 0);
+        assert!(
+            !moved_to.join("IMG_MOVED_DIR.jpg").exists(),
+            "回滚必须经持有目录句柄按物理身份回收本次发布对象"
+        );
+    }
+
+    // 3) 发布后父目录 fsync 失败：必须回滚刚发布的文件且 0 写库。
+    {
+        let (dir, db, ing) = setup().await;
+        let root = dir.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let pinned = platform::PinnedLibraryRoot::open(&root).unwrap();
+        let payload = jpeg_with_exif("2024:07:03 10:00:00");
+        let hash = blake3_of(&payload);
+        let (sd, sf, sid, abs) = stage_confined_file(&pinned, &root, "stage-fsync", &payload);
+
+        let hooks = core_index::PublishTestHooks {
+            force_copy_fallback: true,
+            before_rename: None,
+            before_dir_fsync: Some(Arc::new(|_rel| {
+                Err(std::io::Error::other("injected parent dir fsync failure"))
+            })),
+            before_copy_reserve: None,
+        };
+        let res = ing
+            .ingest_flow_expected_with_pair(
+                &pinned,
+                &sd,
+                "stage-fsync",
+                sf,
+                sid,
+                hash,
+                &IncomingFile {
+                    src_path: abs,
+                    file_name: "IMG_FSYNC.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    src_device: DEV_A.to_vec(),
+                    capture_at_ms_hint: None,
+                },
+                &core_index::SourceHint::default(),
+                None,
+                Some(&hooks),
+            )
+            .await;
+        assert!(res.is_err(), "父目录 fsync 失败必须中止且不落库");
+        assert_eq!(db.count_assets().await.unwrap(), 0);
+        let month_dir = root.join(format!("originals/{DEV_DIR_A}/2024/07"));
+        assert!(
+            !month_dir.join("IMG_FSYNC.jpg").exists(),
+            "父目录 fsync 失败后必须按物理身份回滚已发布文件"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tc_core_039_preserves_live_photo_companion_alignment_direct_priority_and_source_promotion()
+{
+    let (dir, db, ing) = setup().await;
+    let root = dir.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+    let pinned = platform::PinnedLibraryRoot::open(&root).unwrap();
+
+    // 1) Live Photo 伴随件损坏补写时，仍保留与主静图同目录、同词干对齐规则（不覆盖旧坏占位）。
+    let still = jpeg_with_exif("2024:08:01 12:00:00");
+    let still_hash = blake3_of(&still);
+    let IngestOutcome::New(still_rel) = ing
+        .ingest_flow(&incoming(dir.path(), "LIVE_01.JPG", &still))
+        .await
+        .unwrap()
+    else {
+        panic!("still must be New");
+    };
+    let mov = mp4_rotated_90(1080, 1920, 1800);
+    let mov_hash = blake3_of(&mov);
+    let pair_hint = core_index::PairHint {
+        pair_id: Some("live:pair-align".into()),
+        pair_kind: storage::PairKind::LivePhoto,
+        peer_hash: still_hash.to_vec(),
+        self_is_companion: true,
+    };
+    let (sd1, sf1, sid1, abs1) = stage_confined_file(&pinned, &root, "stage-mov-1", &mov);
+    let IngestOutcome::New(mov_rel) = ing
+        .ingest_flow_expected_with_pair(
+            &pinned,
+            &sd1,
+            "stage-mov-1",
+            sf1,
+            sid1,
+            mov_hash,
+            &IncomingFile {
+                src_path: abs1,
+                file_name: "OTHER_NAME.MOV".into(),
+                media_type: "video/quicktime".into(),
+                src_device: DEV_A.to_vec(),
+                capture_at_ms_hint: Some(1_700_000_000_000),
+            },
+            &core_index::SourceHint::default(),
+            Some(&pair_hint),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("mov must be New");
+    };
+    let still_parent = Path::new(&still_rel).parent().unwrap();
+    assert_eq!(Path::new(&mov_rel).parent().unwrap(), still_parent);
+    assert!(mov_rel.ends_with("/LIVE_01.MOV"), "got {mov_rel}");
+
+    // 将伴随件原地改坏（等长），再次入库须保留同目录对齐（LIVE_01-1.MOV），且原坏占位不动。
+    let corrupt_mov: Vec<u8> = mov.iter().map(|b| b ^ 0xAA).collect();
+    fs::write(root.join(&mov_rel), &corrupt_mov).unwrap();
+    let (sd2, sf2, sid2, abs2) = stage_confined_file(&pinned, &root, "stage-mov-2", &mov);
+    let IngestOutcome::Moved(mov_rel_2) = ing
+        .ingest_flow_expected_with_pair(
+            &pinned,
+            &sd2,
+            "stage-mov-2",
+            sf2,
+            sid2,
+            mov_hash,
+            &IncomingFile {
+                src_path: abs2,
+                file_name: "OTHER_NAME.MOV".into(),
+                media_type: "video/quicktime".into(),
+                src_device: DEV_A.to_vec(),
+                capture_at_ms_hint: Some(1_700_000_000_000),
+            },
+            &core_index::SourceHint::default(),
+            Some(&pair_hint),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("corrupt companion backfill must be Moved");
+    };
+    assert_eq!(Path::new(&mov_rel_2).parent().unwrap(), still_parent);
+    assert!(mov_rel_2.ends_with("/LIVE_01-1.MOV"), "got {mov_rel_2}");
+    assert_eq!(fs::read(root.join(&mov_rel)).unwrap(), corrupt_mov);
+
+    // 2) 直接 db.get_asset(hash) 优先于 alias_target(hash)；且 asset_source 存活候选可经 promote_asset_path 晋升。
+    let direct_bytes = jpeg_with_exif("2024:08:02 12:00:00");
+    let direct_hash = blake3_of(&direct_bytes);
+    let alias_bytes = jpeg_with_exif("2024:08:03 12:00:00");
+    let alias_hash = blake3_of(&alias_bytes);
+    let IngestOutcome::New(direct_rel) = ing
+        .ingest_flow(&incoming(dir.path(), "DIRECT.JPG", &direct_bytes))
+        .await
+        .unwrap()
+    else {
+        panic!("direct must be New");
+    };
+    let alias_rel = "originals/alias_target.jpg";
+    fs::write(root.join(alias_rel), &alias_bytes).unwrap();
+    let direct_row = db.get_asset(&direct_hash).await.unwrap().unwrap();
+    let alias_row = storage::Asset {
+        hash: alias_hash.to_vec(),
+        rel_path: alias_rel.into(),
+        media_type: "image/jpeg".into(),
+        bytes: alias_bytes.len() as i64,
+        taken_at: Some(1),
+        width: None,
+        height: None,
+        src_device: DEV_A.to_vec(),
+        added_at: 2,
+        thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
+    };
+    // 建立 direct_hash -> alias_hash 别名后再补回 direct_row，制造两者并存场景。
+    db.supersede_asset(&direct_hash, &alias_row, "staged-unused", 2)
+        .await
+        .unwrap();
+    db.clear_pending_swap(&alias_hash).await.unwrap();
+    db.insert_asset(&direct_row).await.unwrap();
+
+    // 直接命中时 via_alias 必须为 false，且指向 direct_hash 而非 alias_hash。
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        core_index::INLINE_DURABLE_VERIFY_CONCURRENCY,
+    ));
+    match core_index::verify_durable_copy_inline(
+        &db,
+        &pinned,
+        &direct_hash,
+        &sem,
+        core_index::INLINE_DURABLE_VERIFY_MAX_BYTES,
+    )
+    .await
+    .unwrap()
+    {
+        core_index::InlineVerifyOutcome::Verified(v) => {
+            assert!(
+                !v.via_alias,
+                "直接 get_asset(hash) 必须严格优先于 alias_target"
+            );
+            assert_eq!(v.asset_hash, direct_hash);
+            assert_eq!(v.rel_path, direct_rel);
+        }
+        _ => panic!("direct asset should verify inline"),
+    }
+
+    // 主路径损坏但 asset_source 里有完好物理副本 ⇒ 经 promote_asset_path 自动晋升。
+    let survivor_rel = "originals/survivor_copy.jpg";
+    fs::write(root.join(survivor_rel), &direct_bytes).unwrap();
+    db.upsert_asset_source(&storage::AssetSource {
+        hash: direct_hash.to_vec(),
+        rel_path: survivor_rel.into(),
+        src_device: DEV_A.to_vec(),
+        file_name: "survivor_copy.jpg".into(),
+        source_kind: "library".into(),
+        source_album: None,
+        added_at: 100,
+    })
+    .await
+    .unwrap();
+    fs::write(root.join(&direct_rel), b"").unwrap(); // 原主路径变 0 字节
+
+    match core_index::verify_durable_copy_inline(
+        &db,
+        &pinned,
+        &direct_hash,
+        &sem,
+        core_index::INLINE_DURABLE_VERIFY_MAX_BYTES,
+    )
+    .await
+    .unwrap()
+    {
+        core_index::InlineVerifyOutcome::Verified(v) => {
+            assert_eq!(v.rel_path, survivor_rel);
+            assert_eq!(
+                db.get_asset(&direct_hash).await.unwrap().unwrap().rel_path,
+                survivor_rel
+            );
+        }
+        _ => panic!("survivor in asset_source must be verified and promoted"),
+    }
+}
