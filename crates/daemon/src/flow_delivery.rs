@@ -2351,7 +2351,6 @@ impl FlowDelivery {
         hash: [u8; 32],
     ) {
         let delivery = self.clone();
-        let awake = self.awake.lease();
         let exit_signal = exited.clone();
         let exit = TaskExit {
             tasks: delivery.tasks.clone(),
@@ -2363,6 +2362,8 @@ impl FlowDelivery {
             VerifyTrigger::OfferWithProvider { grant, .. } => Some(grant.as_ref().clone()),
             VerifyTrigger::StatusOnly => None,
         };
+        // 只有带供数端的 offer 可能转为下载；只读回执核验不延长设备唤醒。
+        let awake = attempted.as_ref().map(|_| self.awake.lease());
         self.spawn_guarded(exit, attempted, async move {
             let _awake = awake;
 
