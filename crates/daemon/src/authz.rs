@@ -64,9 +64,8 @@ fn is_known_method(method: &str) -> bool {
     UNPAIRED_METHODS.contains(&method) || role_allows(Role::Member, method)
 }
 
-/// 权限表 (T-030): viewer 只许浏览/诊断; member 加 backup.* 和新 Flow
-/// delivery。pair 确认走 IPC 而非网络方法（见 T-034），所以没有任何已配对
-/// 角色能经网络调 pair.request（#1050：Owner 角色已退役）。
+/// 权限表 (T-030): viewer 只许浏览/诊断; member 额外允许列明的备份与流式交付方法。
+/// 已配对角色均不能经网络调 pair.request（#1050：Owner 角色已退役）。
 fn role_allows(role: Role, method: &str) -> bool {
     let viewer_ok = matches!(
         method,
@@ -84,7 +83,19 @@ fn role_allows(role: Role, method: &str) -> bool {
     // UX-06: 任一端可单方停止——任何已配对角色都可以撤销自己
     // （device.unpair 只作用于调用者自身，无需 owner 在场）。
     let self_unpair = method == methods::DEVICE_UNPAIR;
-    let member_delivery = method.starts_with("backup.") || method.starts_with("flow.");
+    let member_delivery = matches!(
+        method,
+        methods::BACKUP_BEGIN
+            | methods::BACKUP_MANIFEST
+            | methods::BACKUP_PRESENCE
+            | methods::BACKUP_COMMIT
+            | methods::FLOW_OFFER
+            | methods::FLOW_STATUS
+            | methods::FLOW_SUSPEND
+            | methods::FLOW_CANCEL_TUPLE
+            | methods::FLOW_AUDIT_SUBMIT
+            | methods::FLOW_SUPERSEDE
+    );
     // #1732：实盘 `stat` 验真是释放手机原图的唯一依据——只许 member；
     // viewer 一律 RoleForbidden，未配对一律 NotPaired（见 [`check`]）。
     let member_verify_present = method == methods::ASSET_VERIFY_PRESENT;
@@ -225,16 +236,89 @@ mod tests {
     }
 
     #[test]
-    fn member_adds_backup_star() {
+    fn protocol_method_permissions() {
+        use methods::*;
+        use Decision::{Allow, Deny};
+        let forbidden = Deny {
+            reason: Reason::RoleForbidden,
+        };
+        let unpaired = Deny {
+            reason: Reason::NotPaired,
+        };
+        // Rust 常量没有迭代接口。只从协议声明取测试输入，不读授权实现；
+        // 声明格式改变时显式失败，避免漏测。BLOBS_FETCH 不属于线协议。
+        let (_, tail) = include_str!("../../proto/src/msgs.rs")
+            .split_once("pub mod methods {")
+            .unwrap();
+        let (body, _) = tail.split_once('}').unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for line in body.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            let (_, value) = line.split_once('=').expect("方法须为常量声明");
+            let m = value
+                .trim()
+                .strip_suffix(';')
+                .and_then(|v| v.strip_prefix('"'))
+                .and_then(|v| v.strip_suffix('"'))
+                .expect("方法须为字符串常量");
+            assert!(seen.insert(m), "重复方法 {m}");
+            assert!(is_known_method(m), "未登记方法 {m}");
+            // 顺序为 Member、Viewer、未配对。
+            let expected = match m {
+                HELLO | PAIR_STATUS | PAIR_CANCEL | PAIR_CONFIRM => [Allow, Allow, Allow],
+                PAIR_REQUEST => [forbidden.clone(), forbidden.clone(), Allow],
+                TIMELINE_PAGE | ASSET_META | THUMB_GET | ASSET_BLOB_TICKET | ALBUM_LIST
+                | ALBUM_ITEMS | DIAG_STATUS | TIMELINE_SUBSCRIBE | DEVICE_UNPAIR => {
+                    [Allow, Allow, unpaired.clone()]
+                }
+                BACKUP_BEGIN | BACKUP_MANIFEST | BACKUP_PRESENCE | BACKUP_COMMIT | FLOW_OFFER
+                | FLOW_STATUS | FLOW_SUSPEND | FLOW_CANCEL_TUPLE | FLOW_AUDIT_SUBMIT
+                | FLOW_SUPERSEDE | ASSET_VERIFY_PRESENT | ALBUM_CREATE | ALBUM_RENAME
+                | ALBUM_DELETE | ALBUM_ADD_ITEMS | ALBUM_REMOVE_ITEMS => {
+                    [Allow, forbidden.clone(), unpaired.clone()]
+                }
+                _ => panic!("缺少权限预期 {m}"),
+            };
+            assert_eq!(
+                [
+                    check(Some(&device(Role::Member)), m),
+                    check(Some(&device(Role::Viewer)), m),
+                    check(None, m)
+                ],
+                expected,
+                "{m}"
+            );
+        }
+        assert_eq!(seen.len(), 30, "协议方法清单变化，请核对权限矩阵");
+    }
+
+    #[test]
+    fn unknown_delivery_methods_are_unsupported() {
+        for m in ["backup.foo", "flow.foo"] {
+            for role in [Role::Member, Role::Viewer] {
+                assert_eq!(
+                    check(Some(&device(role)), m),
+                    Decision::Deny {
+                        reason: Reason::UnsupportedMethod
+                    },
+                    "{role:?} {m}"
+                );
+            }
+            assert_eq!(
+                check(None, m),
+                Decision::Deny {
+                    reason: Reason::NotPaired
+                },
+                "{m}"
+            );
+        }
+    }
+
+    #[test]
+    fn member_can_manage_albums_but_not_request_pairing() {
         let d = device(Role::Member);
-        assert!(allowed(Some(&d), methods::BACKUP_BEGIN));
-        assert!(allowed(Some(&d), methods::BACKUP_MANIFEST));
-        assert!(allowed(Some(&d), methods::BACKUP_COMMIT));
-        assert!(allowed(Some(&d), methods::FLOW_OFFER));
-        assert!(allowed(Some(&d), methods::FLOW_STATUS));
-        assert!(allowed(Some(&d), methods::FLOW_SUSPEND));
-        assert!(allowed(Some(&d), methods::FLOW_CANCEL_TUPLE));
-        assert!(allowed(Some(&d), methods::FLOW_AUDIT_SUBMIT));
         for m in [
             methods::ALBUM_LIST,
             methods::ALBUM_ITEMS,
