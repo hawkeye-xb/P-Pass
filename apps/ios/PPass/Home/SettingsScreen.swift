@@ -5,7 +5,6 @@ import SwiftUI
 struct SettingsScreen: View {
     @Environment(\.openURL) private var openURL
     @EnvironmentObject var app: AppModel
-    @State private var showDetails = false
     @State private var cancelSnapshot: RemainingSnapshot?
     @State private var asking = false
     @State private var askingLanguage = false
@@ -44,20 +43,21 @@ struct SettingsScreen: View {
                         .padding(.vertical, 6)
                         .ppTinted(PPColor.actBg)
                     }
-                } else if case .trouble(let detail) = app.uiState {
+                } else if app.facts.failed > 0 || app.facts.unfinished > 0 {
                     Section {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(L.s(app.facts.troubleTextKey))
-                                .font(PPFont.cardTitle).foregroundStyle(PPColor.act)
-                            Text(L.s("run_failed")).font(PPFont.cardBody).foregroundStyle(PPColor.ink60)
-                            Button(L.s(showDetails ? "trouble_details_hide" : "trouble_details_show")) { showDetails.toggle() }
-                                .font(PPFont.sans(PPUI.TextSize.detailToggle, .bold, relativeTo: .footnote)).underline()
-                                .foregroundStyle(PPColor.ink40).buttonStyle(.borderless)
-                            if showDetails { Text(detail).font(PPFont.monoSmall).foregroundStyle(PPColor.ink40).textSelection(.enabled) }
-                            PPButton(title: L.s("try_again")) { app.retry() }
+                        NavigationLink {
+                            SyncDetailsScreen().id(app.syncPairingId).toolbar(.hidden, for: .tabBar)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if app.facts.failed > 0 {
+                                    SyncText(app.facts.failureSummary)
+                                        .font(PPFont.cardTitle).foregroundStyle(PPColor.act)
+                                }
+                                SyncText(L.s("sync_details")).font(PPFont.cardBody)
+                            }
                         }
-                        .padding(.vertical, 6)
-                        .ppTinted(PPColor.actBg)
+                        .accessibilityIdentifier("syncDetailsLink")
+                        .ppTinted(app.facts.failed > 0 ? PPColor.actBg : Color.clear)
                     }
                 }
                 settingsSection
@@ -655,5 +655,60 @@ struct PhotoPickerSheet: UIViewControllerRepresentable {
             if !results.isEmpty { parent.onPicked(results) }
             parent.dismiss()
         }
+    }
+}
+
+private struct SyncDetailsScreen: View {
+    @EnvironmentObject private var app: AppModel
+    @State private var load = SyncDetailsLoad()
+    @State private var retrying: SyncItem.ID?
+    @State private var revision = 0
+
+    var body: some View {
+        List {
+            Section {
+                if load.failed {
+                    Button(L.s("error_generic")) { revision += 1 }
+                } else if let items = load.items {
+                    if items.isEmpty { Text(L.s("sync_empty")) }
+                    ForEach(items.map { SyncRow($0, view: app.facts.view) }) { row in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                SyncText(row.name).font(PPFont.cardTitle).lineLimit(2).truncationMode(.middle)
+                                SyncText("\(row.size) · \(row.status)").font(PPFont.cardBody).foregroundStyle(PPColor.ink60)
+                            }
+                            Spacer()
+                            if row.canRetry {
+                                Button {
+                                    retrying = row.id
+                                    Task {
+                                        defer { retrying = nil }
+                                        do {
+                                            try await app.retrySyncItem(row.id)
+                                            revision += 1
+                                        } catch { load.receive(nil) }
+                                    }
+                                } label: { SyncText(L.s("sync_retry")) }
+                                .syncAction("retry-\(row.id.orderId)")
+                                .buttonStyle(.borderless).disabled(retrying != nil)
+                            }
+                        }
+                    }
+                } else { ProgressView() }
+            } footer: { SyncText(L.s("sync_release_note")) }
+        }
+        .navigationTitle(L.s("sync_details"))
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: revision) {
+            let generation = load.begin()
+            do {
+                let snapshot = try await app.syncItems()
+                if !Task.isCancelled { load.finish(snapshot, generation: generation) }
+            } catch {
+                if !Task.isCancelled { load.finish(nil, generation: generation) }
+            }
+        }
+        .onChange(of: app.facts.syncSnapshot) { load.receive($0) }
+        .refreshable { revision += 1 }
     }
 }

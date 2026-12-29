@@ -1,4 +1,4 @@
-import PPassCore
+@testable import PPassCore
 import XCTest
 @testable import PPass
 
@@ -6,6 +6,74 @@ import XCTest
 /// ui/BackupStatusTest、ui/UI16HeroGreenGateTest、backup/flow/W5EngineViewUiTest、ARCH14UiProjectionTest 的纯函数部分。
 final class HomeProjectionTests: XCTestCase {
     typealias P = HomeProjection
+
+    func testNewSnapshotWinsOverLateLoadAndError() {
+        let id = SyncItem.ID(orderId: 1, companionId: nil, pairingId: "pair", version: "v1")
+        let item = SyncItem(id: id, mediaId: "A", fileName: "A.mov", sizeBytes: 42, failed: true, lastError: .read)
+        var state = SyncDetailsLoad()
+        let old = state.begin()
+        state.receive([])
+        state.finish([item], generation: old)
+        XCTAssertEqual(state.items, [])
+        state.finish(nil, generation: old)
+        XCTAssertFalse(state.failed)
+        XCTAssertEqual(state.items, [])
+        let refresh = state.begin()
+        state.finish([item], generation: refresh)
+        XCTAssertEqual(state.items, [item])
+        state.receive(nil)
+        state.finish([], generation: refresh)
+        XCTAssertTrue(state.failed)
+        XCTAssertNil(state.items)
+    }
+
+    func test2508FailureSummary() {
+        L.apply(.zh)
+        defer { L.reset() }
+        XCTAssertEqual(P.backupUiState(FlowFacts(failed: 2), noAlbums: false), .trouble("2 项备份失败"))
+    }
+
+    func test2508StageAndDetailsCopy() throws {
+        L.apply(.zh)
+        defer { L.reset() }
+        var view = EngineSnapshot(state: .running, pending: 1)
+        view.fetchingFileName = "A.mov"
+        XCTAssertEqual(TransferText.stage(view), "准备导入 · A.mov")
+        view.fetchingMediaId = "asset"
+        let id = SyncItem.ID(orderId: 10, companionId: nil, pairingId: "pair", version: "v1")
+        let item = SyncItem(id: id, mediaId: "asset", fileName: "A.mov", sizeBytes: 2, failed: false, lastError: nil)
+        let row = SyncRow(item, view: view)
+        XCTAssertEqual(row.name, "A.mov")
+        XCTAssertEqual(row.status, "准备导入")
+        view = EngineSnapshot(state: .running, pending: 1, currentFileName: "A.mov", currentOrderId: 10,
+                              currentBytesSent: 1, currentTotalBytes: 2)
+        XCTAssertEqual(TransferText.stage(view), "发送中")
+        XCTAssertEqual(TransferText.bytes(1, 2), "1 / 2 B")
+        view.currentBytesSent = 2
+        XCTAssertEqual(TransferText.stage(view), "电脑保存中")
+        XCTAssertEqual(TransferText.bytes(2, 2), "2 / 2 B")
+        view.currentBytesSent = 0; view.currentTotalBytes = 0
+        XCTAssertEqual(TransferText.stage(view), "发送中")
+        XCTAssertEqual(L.s("sync_details"), "未完成与失败")
+        XCTAssertEqual(L.s("sync_release_note"), "释放空间前仍需检查电脑上的文件。")
+        XCTAssertEqual(SyncRow.reason(.read), "无法读取文件")
+        XCTAssertEqual(SyncRow.reason(.waitingForStability), "文件仍在变动，请等写入完成后重试。")
+        XCTAssertEqual(SyncRow.reason(nil), "备份失败，原因未知")
+        XCTAssertEqual(SyncRow.size(nil), "大小未知")
+    }
+
+    func test2508UnavailableSourceShowsReasonWithoutRetryButton() {
+        L.apply(.zh)
+        defer { L.reset() }
+        for clip: Int64? in [nil, 7] {
+            let id = SyncItem.ID(orderId: 1, companionId: clip, pairingId: "pair", version: "v1")
+            let item = SyncItem(id: id, mediaId: "asset", fileName: nil, sizeBytes: nil, failed: false,
+                                lastError: nil, sourceUnavailable: true)
+            let row = SyncRow(item, view: nil)
+            XCTAssertEqual(row.status, "有备份来源暂时访问不了，恢复访问后继续备份。")
+            XCTAssertFalse(row.canRetry)
+        }
+    }
 
     func testStabilityWarningReplacesGenericFailureOnlyForChangingFiles() {
         let counts = OrderCounts(byState: [.failed: 1], confirmed: 0, lastSuccessAt: 0,
@@ -16,6 +84,12 @@ final class HomeProjectionTests: XCTestCase {
     }
 
     func testMixedFailuresKeepGenericTroubleMessage() {
+        L.apply(.zh)
+        defer { L.reset() }
+        let changing = FlowFacts(failed: 2, waitingForStability: 2)
+        let mixed = FlowFacts(failed: 2, waitingForStability: 1)
+        XCTAssertEqual(P.backupUiState(changing, noAlbums: false), .trouble("文件仍在变动，请等写入完成后重试。"))
+        XCTAssertEqual(P.backupUiState(mixed, noAlbums: false), .trouble("2 项备份失败"))
         let counts = OrderCounts(byState: [.failed: 2], confirmed: 0, lastSuccessAt: 0,
                                  missingSourceUnacknowledged: 0, missingSourceAcknowledged: 0, waitingForStability: 1)
         XCTAssertEqual(FlowFacts().applying(counts: .success(counts)).troubleTextKey, "state_trouble")
@@ -154,6 +228,19 @@ final class HomeProjectionTests: XCTestCase {
     }
 
     /// 对齐 Android FINISHING：字节已全部发出、在等确认，不算「没有新数据」。
+    func testSavingNeverUsesSlowTextOrWaitingTint() {
+        let now = Date(timeIntervalSince1970: 100)
+        func slow(_ sent: Int64, _ seconds: Int) -> Int? {
+            let view = EngineSnapshot(state: .running, currentOrderId: 1, currentBytesSent: sent, currentTotalBytes: 100)
+            return TransferText.slowSeconds(view, mark: (1, sent, now.addingTimeInterval(-Double(seconds))), now: now)
+        }
+        XCTAssertNil(slow(99, 14))
+        XCTAssertEqual(slow(99, 15), 15)
+        XCTAssertNil(slow(100, 15))
+        XCTAssertNil(slow(100, 60))
+        XCTAssertNil(slow(101, 60))
+    }
+
     func test_all_bytes_sent_is_finishing_not_slow() {
         XCTAssertTrue(TransferText.isFinishing(sent: 100, total: 100))
         XCTAssertFalse(TransferText.isFinishing(sent: 99, total: 100))
@@ -168,7 +255,7 @@ final class HomeProjectionTests: XCTestCase {
 
     func test_waiting_outranks_failures_but_not_paired_does_not() {
         XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .waiting, waitReason: .battery), failed: 2), noAlbums: false), .waiting(.battery))
-        XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .waiting, waitReason: .notPaired), failed: 2), noAlbums: false), .trouble("flow.failed=2"))
+        XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .waiting, waitReason: .notPaired), failed: 2), noAlbums: false), .trouble(L.f("sync_failed_count", 2)))
     }
 
     func test_hero_action_pause_resume_and_hidden() {

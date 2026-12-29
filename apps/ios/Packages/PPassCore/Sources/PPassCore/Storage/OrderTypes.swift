@@ -49,6 +49,27 @@ public enum MediaOrder {
     public static func key(_ a: String) -> [UInt8] { Array(a.utf8) }
 }
 
+public enum SyncFailure: String, Sendable {
+    case read, save, connection, unknown
+    case waitingForStability = "waiting_for_stability"
+
+    static func classify(_ reason: String?) -> Self {
+        if reason == "invalid:ReceiptMismatch" { return .save }
+        switch reason?.split(separator: ":").first {
+        case "import", "provider": return .read
+        case "rejected", "pushed", "receipt_mismatch": return .save
+        case "network", "connection": return .connection
+        default: return .unknown
+        }
+    }
+}
+
+func syncFileName(_ name: String?) -> String? {
+    guard let leaf = name?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last,
+          !leaf.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    return String(leaf)
+}
+
 /// 一行 order。[id] 永不复用，填进协议的 `queue_sequence`（`lease_token` = `lease-<id>`）。
 /// 同一个 [mediaId] 可以有多行；「当前」那一行是该 media_id 下 id 最大的那行。
 public struct Order: Equatable, Sendable {
@@ -68,6 +89,9 @@ public struct Order: Equatable, Sendable {
     public let updatedAtMs: Int64
     /// 照片库里已经没有这张的原图；CONFIRMED 不改写，只打此标记。
     public let sourceMissing: Bool
+    public var fileName: String? = nil
+    public var lastError: SyncFailure? = nil
+    public var confirmedAt: Int64? = nil
     public var nextRetryAtMs: Int64 = 0
     public var changeRetries: Int = 0
     /// 手动重试将变化次数归零，但保留到期时间为「现在」，仍按同一路径跟踪新版本。
@@ -82,7 +106,10 @@ public struct NewOrder: Equatable, Sendable {
     public let state: OrderState
     public let pairingId: String
 
-    public init(mediaId: String, sourceVersion: String, bucketId: String, contentHash: String?, state: OrderState, pairingId: String) {
+    public let fileName: String?
+
+    public init(mediaId: String, sourceVersion: String, bucketId: String, contentHash: String?, state: OrderState, pairingId: String, fileName: String? = nil) {
+        self.fileName = syncFileName(fileName)
         precondition(!mediaId.isEmpty, "mediaId must not be empty")
         precondition(!sourceVersion.isBlank, "sourceVersion must not be blank")
         precondition(contentHash == nil || !contentHash!.isBlank, "contentHash must be nil or non-blank")
@@ -222,6 +249,10 @@ public struct CompanionOrder: Equatable, Sendable {
     public let createdAtMs: Int64
     public let updatedAtMs: Int64
     public let origin: CompanionOrderOrigin
+    public let fileName: String?
+
+    public let lastError: SyncFailure?
+    public let confirmedAt: Int64?
 
     public init(
         id: Int64,
@@ -233,8 +264,13 @@ public struct CompanionOrder: Equatable, Sendable {
         pairingId: String,
         createdAtMs: Int64,
         updatedAtMs: Int64,
-        origin: CompanionOrderOrigin = .backfill
+        origin: CompanionOrderOrigin = .backfill,
+        fileName: String? = nil,
+        lastError: SyncFailure? = nil,
+        confirmedAt: Int64? = nil
     ) {
+        self.lastError = lastError
+        self.confirmedAt = confirmedAt
         self.id = id
         self.mediaId = mediaId
         self.primaryHash = primaryHash
@@ -245,6 +281,7 @@ public struct CompanionOrder: Equatable, Sendable {
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
         self.origin = origin
+        self.fileName = syncFileName(fileName)
     }
 }
 
@@ -256,6 +293,7 @@ public struct NewCompanionOrder: Equatable, Sendable {
     public let state: CompanionOrderState
     public let pairingId: String
     public let origin: CompanionOrderOrigin
+    public let fileName: String?
 
     public init(
         mediaId: String,
@@ -263,7 +301,8 @@ public struct NewCompanionOrder: Equatable, Sendable {
         companionHash: String? = nil,
         state: CompanionOrderState = .pending,
         pairingId: String = "",
-        origin: CompanionOrderOrigin = .backfill
+        origin: CompanionOrderOrigin = .backfill,
+        fileName: String? = nil
     ) {
         precondition(!mediaId.isEmpty, "mediaId must not be empty")
         precondition(!primaryHash.isBlank, "primaryHash must not be blank")
@@ -274,5 +313,6 @@ public struct NewCompanionOrder: Equatable, Sendable {
         self.state = state
         self.pairingId = pairingId
         self.origin = origin
+        self.fileName = syncFileName(fileName)
     }
 }

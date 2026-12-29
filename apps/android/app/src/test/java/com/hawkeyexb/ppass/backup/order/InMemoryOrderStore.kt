@@ -75,7 +75,7 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
 
     private fun Tx.insertRow(order: NewOrder, now: Long): Order {
         lastId += 1
-        val row = Order(lastId, order.mediaId, order.sourceVersion, order.bucketId, order.contentHash, order.state, 0, order.pairingId, now, now, locationRedacted = order.locationRedacted, dateAddedSec = order.dateAddedSec)
+        val row = Order(lastId, order.mediaId, order.sourceVersion, order.bucketId, order.contentHash, order.state, 0, order.pairingId, now, now, locationRedacted = order.locationRedacted, dateAddedSec = order.dateAddedSec, fileName = order.fileName.displayNameOnly(), confirmedAt = now.takeIf { order.receipt && order.state == OrderState.CONFIRMED })
         rows[row.id] = row
         return row
     }
@@ -148,11 +148,15 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
         advance: GenerationAdvance?,
         scanTo: Long?,
         audit: AuditRecord?,
+        error: OrderError?,
+        receipt: Boolean,
     ): Boolean = inTransaction {
         val row = rows[id] ?: return@inTransaction false
         if (row.state !in expected) return@inTransaction false
         rows[id] = row.copy(
             state = to,
+            lastError = error.takeIf { to == OrderState.FAILED },
+            confirmedAt = clock().takeIf { receipt && to == OrderState.CONFIRMED },
             attempts = if (countAttempt) row.attempts + 1 else row.attempts,
             contentHash = row.contentHash ?: contentHash,
             updatedAtMs = clock(),
@@ -228,7 +232,7 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
 
     override fun retryFailed(audit: AuditRecord?): Int = inTransaction {
         val failed = rows.values.groupBy { it.mediaId }.map { (_, v) -> v.maxBy { it.id } }.filter { it.state == OrderState.FAILED }
-        failed.forEach { rows[it.id] = it.copy(state = OrderState.PENDING, updatedAtMs = clock()) }
+        failed.forEach { rows[it.id] = it.copy(state = OrderState.PENDING, lastError = null, updatedAtMs = clock()) }
         audit?.let { audits += it }
         failed.size
     }

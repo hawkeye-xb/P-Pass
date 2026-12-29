@@ -1,6 +1,6 @@
 import SwiftUI
 @testable import PPass
-import PPassCore
+@testable import PPassCore
 import UIKit
 import XCTest
 
@@ -8,6 +8,17 @@ import XCTest
 @MainActor
 final class HeroCardTests: XCTestCase {
     private final class StubHeroEngine: BackupEngine {
+        var syncPairingId: String? = "pair1"
+        var onRetry: ((SyncItem.ID) -> Void)?
+        func syncItems() async throws -> [SyncItem] {
+            guard let pair = syncPairingId else { return [] }
+            let name = pair == "pair1" ? "A.mov" : "B.mov"
+            let a = SyncItem.ID(orderId: 1, companionId: nil, pairingId: pair, version: "v1")
+            let b = SyncItem.ID(orderId: 2, companionId: nil, pairingId: pair, version: "v1")
+            return [SyncItem(id: a, mediaId: "id-1", fileName: name, sizeBytes: 1000, failed: true, lastError: .read),
+                    SyncItem(id: b, mediaId: "id-2", fileName: name, sizeBytes: nil, failed: false, lastError: nil)]
+        }
+        func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool { onRetry?(id); return true }
         var stubFacts: FlowFacts
         init(facts: FlowFacts) { self.stubFacts = facts }
         func facts() -> FlowFacts { stubFacts }
@@ -45,6 +56,88 @@ final class HeroCardTests: XCTestCase {
         func addFolderSource(at url: URL, displayName: String) async throws {}
         func reauthorizeFolderSource(id: String, at url: URL) async throws {}
         func removeFolderSource(id: String) throws {}
+    }
+
+    func test2508RedCardOpensDetailsAndSameCountPairChangeReplacesRows() throws {
+        let fake = FakeBackend.make(.trouble)
+        let engine = StubHeroEngine(facts: FlowFacts(view: EngineSnapshot(), failed: 1, unfinished: 2))
+        let app = AppModel(backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live,
+            media: fake.media, pairing: fake.pairing, engine: engine, entitlement: fake.entitlement))
+        L.apply(.zh)
+        defer { L.reset() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let probe = SyncRenderProbe()
+        let host = UIHostingController(rootView: SettingsScreen().environmentObject(app).environment(\.syncRenderProbe, probe))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        func waitUntil(_ message: String, _ condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                window.layoutIfNeeded()
+                host.view.layoutIfNeeded()
+                if condition() { return }
+                RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(1.0 / 60)))
+            } while Date() < deadline
+            XCTFail("\(message)，实际渲染：\(probe.texts.values)")
+            throw CocoaError(.coderValueNotFound)
+        }
+        func find(_ text: String) throws {
+            try waitUntil("缺少 \(text)") { probe.texts.values.contains { $0.contains(text) } }
+        }
+        func tap(_ action: String) throws {
+            try waitUntil("缺少可用动作 \(action)") { probe.actions[action] != nil }
+            try XCTUnwrap(probe.actions[action])()
+        }
+        let idle = engine.stubFacts
+        var v = EngineSnapshot(state: .running, pending: 1)
+        v.fetchingFileName = "A.mov"
+        for (sent, total, title) in [(0, 0, "准备导入 · A.mov"), (1, 2, "发送中 · A.mov"), (2, 2, "电脑保存中 · A.mov")] {
+            if total > 0 {
+                v = EngineSnapshot(state: .running, pending: 1, currentFileName: "A.mov", currentOrderId: 1,
+                                   currentBytesSent: Int64(sent), currentTotalBytes: Int64(total))
+            }
+            engine.stubFacts.view = v
+            app.refresh()
+            try find(title)
+            if total > 0 { try find("\(sent) / 2 B") }
+        }
+        engine.stubFacts = idle
+        app.refresh()
+        try find("1 项备份失败")
+        try find("未完成与失败")
+        let collection = try XCTUnwrap(firstCollectionView(in: host.view))
+        let title = try XCTUnwrap(probe.texts.first { $0.value == "未完成与失败" }?.key)
+        try waitUntil("未找到明细入口布局") { probe.frames[title] != nil }
+        let frame = try XCTUnwrap(probe.frames[title])
+        let center = collection.convert(CGPoint(x: frame.midX, y: frame.midY), from: host.view)
+        let path = try XCTUnwrap(collection.indexPathForItem(at: center))
+        collection.selectItem(at: path, animated: false, scrollPosition: [])
+        collection.delegate?.collectionView?(collection, didSelectItemAt: path)
+        try find("A.mov")
+        try find(L.byteCount(1000))
+        try find("无法读取文件")
+        try find("大小未知")
+        try find("等待发送")
+        try find("释放空间前仍需检查电脑上的文件。")
+        XCTAssertFalse(probe.texts.values.contains { $0.contains("flow.failed") })
+        let accepted = expectation(description: "按唯一订单重试")
+        engine.onRetry = { id in
+            XCTAssertEqual(id.orderId, 1)
+            XCTAssertEqual(id.pairingId, "pair1")
+            accepted.fulfill()
+        }
+        try find("重试")
+        try tap("retry-1")
+        wait(for: [accepted], timeout: 3)
+        engine.syncPairingId = "pair2"
+        app.refresh()
+        try find("B.mov")
+        try waitUntil("切换后仍有旧素材") { !probe.texts.values.contains { $0.contains("A.mov") } }
     }
 
     private func firstCollectionView(in root: UIView) -> UICollectionView? {

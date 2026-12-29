@@ -49,6 +49,8 @@ public protocol OrderStore: AnyObject, Sendable, OrderCountReading {
     func advanceScan(_ cursor: String) throws
     func finishScan() throws
     /// 用户点「重试」：当前行里所有 FAILED 改回 PENDING（失败次数保留）。
+    func retrySyncItem(_ id: SyncItem.ID, audit: AuditRecord) throws -> Bool
+    func recordCompanionName(_ id: Int64, fileName: String) throws
     func retryFailed(audit: AuditRecord?) throws -> Int
 
     // UI 读口径
@@ -84,7 +86,7 @@ public protocol OrderStore: AnyObject, Sendable, OrderCountReading {
     func pendingCompanionOrders(origin: CompanionOrderOrigin, limit: Int) throws -> [CompanionOrder]
     /// 比较并转换：只有当前状态在 [expected] 里时才改成 [to]。切到 `confirmed` 时必须已有或同时传入非空 `companionHash`。
     @discardableResult
-    func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, countAttempt: Bool, companionHash: String?) throws -> Bool
+    func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, countAttempt: Bool, companionHash: String?, failure: SyncFailure?) throws -> Bool
     /// 把失败次数未达上限的 `failed` 伴随记录改回 `pending`（失败次数保留）。
     @discardableResult
     func retryFailedCompanionOrders(maxAttempts: Int) throws -> Int
@@ -117,6 +119,13 @@ extension OrderStore {
 
     public func pendingCompanionOrders(origin: CompanionOrderOrigin) throws -> [CompanionOrder] {
         try pendingCompanionOrders(origin: origin, limit: Int.max)
+    }
+
+    @discardableResult
+    public func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState,
+                                         countAttempt: Bool, companionHash: String?) throws -> Bool {
+        try transitionCompanionOrder(id, expected: expected, to: to, countAttempt: countAttempt,
+                                     companionHash: companionHash, failure: nil)
     }
 
     @discardableResult
@@ -207,8 +216,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     private static let openRoundKey = "open_round_id"
     private static let auditOncePrefix = "audit_once:"
 
-    private static let columns = "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, next_retry_at_ms, change_retries"
-    private static let companionColumns = "id, media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, origin"
+    private static let columns = "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, file_name, last_error, confirmed_at, next_retry_at_ms, change_retries"
+    private static let companionColumns = "id, media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, origin, file_name, last_error, confirmed_at"
     private static let isCurrent = "o.id = (SELECT MAX(id) FROM orders WHERE media_id = o.media_id)"
     private static let allStates = OrderState.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")
     private static let allCompanionStates = CompanionOrderState.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")
@@ -218,6 +227,9 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         """
         CREATE TABLE IF NOT EXISTS orders (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_name       TEXT,
+            last_error      TEXT,
+            confirmed_at    INTEGER,
             media_id        TEXT    NOT NULL,
             source_version  TEXT    NOT NULL,
             bucket_id       TEXT    NOT NULL,
@@ -238,6 +250,9 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         """
         CREATE TABLE IF NOT EXISTS companion_orders (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_name       TEXT,
+            last_error      TEXT,
+            confirmed_at    INTEGER,
             media_id        TEXT    NOT NULL,
             primary_hash    TEXT    NOT NULL,
             companion_hash  TEXT,
@@ -306,49 +321,55 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
 
     private static func openAndMigrate(_ path: String) throws -> SQLiteDatabase {
         let db = try SQLiteDatabase(path: path)
-        // 第一次真正读文件在这里：坏文件会在这一步报 NOTADB / CORRUPT。
-        var version: Int64 = 0
-        try db.query("PRAGMA user_version") { version = $0.int(0) }
         try db.exec("PRAGMA journal_mode=WAL")
         try db.exec("PRAGMA foreign_keys=OFF")
-        if version == 3 || version == 4 {
-            // v3 → v4 原地迁移：补齐 companion_orders.origin 与索引，完整保留 orders / companion_orders / sqlite_sequence。
-            try db.exec("BEGIN IMMEDIATE")
-            do {
-                try db.exec("ALTER TABLE orders ADD COLUMN next_retry_at_ms INTEGER NOT NULL DEFAULT 0")
-                try db.exec("ALTER TABLE orders ADD COLUMN change_retries INTEGER NOT NULL DEFAULT 0")
-                var hasOrigin = false
-                try db.query("PRAGMA table_info(companion_orders)") {
-                    if $0.text(1) == "origin" { hasOrigin = true }
-                }
-                if !hasOrigin {
-                    try db.exec(
-                        "ALTER TABLE companion_orders ADD COLUMN origin TEXT NOT NULL DEFAULT 'backfill' CHECK (origin IN (\(allCompanionOrigins)))"
-                    )
-                }
-                try db.exec("DROP INDEX IF EXISTS companion_orders_state")
-                try db.exec("CREATE INDEX IF NOT EXISTS companion_orders_state ON companion_orders (state, origin, id)")
-                try db.exec("CREATE INDEX IF NOT EXISTS companion_orders_media ON companion_orders (media_id, id)")
-                try db.exec("PRAGMA user_version = \(schemaVersion)")
-                try db.exec("COMMIT")
-            } catch {
-                try? db.exec("ROLLBACK")
-                throw error
+        try db.exec("BEGIN IMMEDIATE")
+        do {
+            var version: Int64 = 0
+            try db.query("PRAGMA user_version") { version = $0.int(0) }
+            guard version <= schemaVersion else {
+                throw SQLiteError(code: SQLITE_ERROR, message: "unsupported newer ledger version: \(version)")
             }
-        } else if version != schemaVersion {
-            // 不认识的版本（含 0 = 新库 / v1 / v2）：删表重建。
-            try db.exec("BEGIN IMMEDIATE")
-            do {
-                for t in tables { try db.exec("DROP TABLE IF EXISTS \(t)") }
-                for sql in schema { try db.exec(sql) }
-                try db.exec("PRAGMA user_version = \(schemaVersion)")
-                try db.exec("COMMIT")
-            } catch {
-                try? db.exec("ROLLBACK")
-                throw error
+            if version >= 3 {
+                // 同为 v5 的库也可能只有冷却列，不能只凭版本号决定是否补列。
+                try completeOrderColumns(db)
+            } else if version != 0 {
+                // 沿用 v1/v2 的旧版初始化约定。
+                for table in tables { try db.exec("DROP TABLE IF EXISTS \(table)") }
             }
+            // 新旧库共用 IF NOT EXISTS 定义，补齐缺失的索引而不重建已有表。
+            for sql in schema { try db.exec(sql) }
+            if version != schemaVersion { try db.exec("PRAGMA user_version = \(schemaVersion)") }
+            try db.exec("COMMIT")
+        } catch {
+            try? db.exec("ROLLBACK")
+            throw error
         }
         return db
+    }
+
+    private static func completeOrderColumns(_ db: SQLiteDatabase) throws {
+        let display = [("file_name", "TEXT"), ("last_error", "TEXT"), ("confirmed_at", "INTEGER")]
+        func addMissing(_ table: String, _ definitions: [(String, String)]) throws {
+            var columns = Set<String>()
+            try db.query("PRAGMA table_info(\(table))") { columns.insert($0.text(1).lowercased()) }
+            for (name, definition) in definitions where !columns.contains(name) {
+                try db.exec("ALTER TABLE \(table) ADD COLUMN \(name) \(definition)")
+            }
+        }
+        try addMissing("orders", display + [
+            ("next_retry_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("change_retries", "INTEGER NOT NULL DEFAULT 0"),
+        ])
+        try addMissing("companion_orders", display + [
+            ("origin", "TEXT NOT NULL DEFAULT 'backfill' CHECK (origin IN (\(allCompanionOrigins)))"),
+        ])
+        // v3 同名索引不含 origin；仅在实际列序不符时替换。
+        var index: [String] = []
+        try db.query("PRAGMA index_info(companion_orders_state)") { index.append($0.text(2)) }
+        if !index.isEmpty && index != ["state", "origin", "id"] {
+            try db.exec("DROP INDEX companion_orders_state")
+        }
     }
 
     public func close() { db.close() }
@@ -386,7 +407,9 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             id: r.int(0), mediaId: r.text(1), sourceVersion: r.text(2), bucketId: r.text(3), contentHash: r.optText(4),
             state: OrderState(rawValue: r.text(5)) ?? .failed, attempts: Int(r.int(6)), pairingId: r.text(7),
             createdAtMs: r.int(8), updatedAtMs: r.int(9), sourceMissing: r.int(10) != 0,
-            nextRetryAtMs: r.int(11), changeRetries: Int(r.int(12))
+            fileName: r.optText(11), lastError: r.optText(12).flatMap(SyncFailure.init(rawValue:)),
+            confirmedAt: r.isNull(13) ? nil : r.int(13),
+            nextRetryAtMs: r.int(14), changeRetries: Int(r.int(15))
         )
     }
 
@@ -399,7 +422,9 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             id: r.int(0), mediaId: r.text(1), primaryHash: r.text(2), companionHash: r.optText(3),
             state: CompanionOrderState(rawValue: r.text(4)) ?? .failed, attempts: Int(r.int(5)), pairingId: r.text(6),
             createdAtMs: r.int(7), updatedAtMs: r.int(8),
-            origin: CompanionOrderOrigin(rawValue: r.text(9)) ?? .backfill
+            origin: CompanionOrderOrigin(rawValue: r.text(9)) ?? .backfill,
+            fileName: r.optText(10), lastError: r.optText(11).flatMap(SyncFailure.init(rawValue:)),
+            confirmedAt: r.isNull(12) ? nil : r.int(12)
         )
     }
 
@@ -469,8 +494,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             }
             let now = clock()
             try db.run(
-                "INSERT INTO orders (media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0)",
-                [.text(order.mediaId), .text(order.sourceVersion), .text(order.bucketId), .optText(order.contentHash), .text(order.state.rawValue), .text(order.pairingId), .int(now), .int(now)]
+                "INSERT INTO orders (media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, file_name) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?)",
+                [.text(order.mediaId), .text(order.sourceVersion), .text(order.bucketId), .optText(order.contentHash), .text(order.state.rawValue), .text(order.pairingId), .int(now), .int(now), .optText(order.fileName)]
             )
             let id = db.lastInsertRowId()
             try writeAdvance(advance)
@@ -538,19 +563,21 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         let attention = rejected || count >= OrderStoreLimits.maxChangeRetries
         let now = clock()
         let retry = attention ? Int64.max : now + OrderStoreLimits.changeDelayMs(count)
+        let failure: SyncFailure? = attention ? (rejected ? .read : .waitingForStability) : nil
         return try inTransaction {
             let changed = try db.run("""
                 UPDATE orders SET state = ?, source_version = ?, updated_at_ms = ?, next_retry_at_ms = ?,
-                    change_retries = ?, attempts = attempts + ?
+                    change_retries = ?, attempts = attempts + ?, last_error = ?, confirmed_at = NULL
                 WHERE id = ? AND state = ? AND change_retries = ?
                 """, [.text(attention ? "FAILED" : "PENDING"), .text(version), .int(now), .int(retry),
-                      .int(Int64(count)), .int(rejected ? 1 : 0), .int(order.id), .text(order.state.rawValue), .int(Int64(order.changeRetries))])
+                      .int(Int64(count)), .int(rejected ? 1 : 0), .optText(failure?.rawValue),
+                      .int(order.id), .text(order.state.rawValue), .int(Int64(order.changeRetries))])
             guard changed == 1 else { return false }
             if order.contentHash != nil {
                 // 已发票的序号与旧 hash 绑定，取消后不能用同一序号提交新的内容。
                 try db.run("""
-                    INSERT INTO orders (media_id, source_version, bucket_id, state, attempts, pairing_id, created_at_ms, updated_at_ms, next_retry_at_ms, change_retries)
-                    SELECT media_id, source_version, bucket_id, state, attempts, pairing_id, updated_at_ms, updated_at_ms, next_retry_at_ms, change_retries
+                    INSERT INTO orders (media_id, source_version, bucket_id, state, attempts, pairing_id, created_at_ms, updated_at_ms, next_retry_at_ms, change_retries, file_name, last_error)
+                    SELECT media_id, source_version, bucket_id, state, attempts, pairing_id, updated_at_ms, updated_at_ms, next_retry_at_ms, change_retries, file_name, last_error
                     FROM orders WHERE id = ?
                     """, [.int(order.id)])
             }
@@ -573,7 +600,11 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         guard !expected.isEmpty else { return false }
         precondition(contentHash == nil || !contentHash!.isBlank, "contentHash must be nil or non-blank")
         var args: [SQLiteValue] = [.text(to.rawValue), .int(clock())]
-        var sql = "UPDATE orders SET state = ?, updated_at_ms = ?"
+        var sql = "UPDATE orders SET state = ?, updated_at_ms = ?, last_error = ?, confirmed_at = ?"
+        args.append(.optText(to == .failed ? SyncFailure.classify(audit?.payload["reason"]).rawValue : nil))
+        if to == .confirmed, let audit, audit.kind == AuditKinds.itemConfirmed, audit.payload["receiptRef"] != nil {
+            args.append(.int(audit.occurredAtMs))
+        } else { args.append(.null) }
         if to.isSettled { sql += ", change_retries = 0, next_retry_at_ms = 0" }
         if countAttempt { sql += ", attempts = attempts + 1" }
         if let contentHash {
@@ -716,10 +747,42 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
 
     public func finishScan() throws { try inTransaction { try writeScan(ScanState(dirty: false, cursor: nil)) } }
 
+    public func recordCompanionName(_ id: Int64, fileName: String) throws {
+        try inTransaction {
+            _ = try db.run("UPDATE companion_orders SET file_name = ? WHERE id = ? AND state = 'uploading'",
+                           [.optText(syncFileName(fileName)), .int(id)])
+        }
+    }
+
+    public func retrySyncItem(_ id: SyncItem.ID, audit: AuditRecord) throws -> Bool {
+        try inTransaction {
+            // 主行仍须是这个素材的最新版本。伴随订单还要匹配这张主图的哈希。
+            let primary = "o.id = ? AND o.pairing_id = ? AND o.source_version = ? AND \(Self.isCurrent)"
+            let args: [SQLiteValue] = [.int(clock()), .int(id.orderId), .text(id.pairingId), .text(id.version)]
+            let changed: Int
+            if let clip = id.companionId {
+                changed = try db.run("""
+                    UPDATE companion_orders SET state = 'pending', last_error = NULL, updated_at_ms = ?
+                    WHERE EXISTS (SELECT 1 FROM orders o WHERE \(primary) AND o.state = 'CONFIRMED'
+                        AND o.media_id = companion_orders.media_id AND o.content_hash = companion_orders.primary_hash)
+                    AND id = ? AND pairing_id = ? AND state = 'failed'
+                    """, args + [.int(clip), .text(id.pairingId)])
+            } else {
+                changed = try db.run("""
+                    UPDATE orders SET state = 'PENDING', last_error = NULL, updated_at_ms = ?1,
+                        next_retry_at_ms = CASE WHEN change_retries > 0 THEN ?1 ELSE 0 END, change_retries = 0
+                    WHERE id IN (SELECT o.id FROM orders o WHERE \(primary)) AND state = 'FAILED'
+                    """, args)
+            }
+            if changed == 1 { try writeAudit(audit) }
+            return changed == 1
+        }
+    }
+
     public func retryFailed(audit: AuditRecord?) throws -> Int {
         try inTransaction {
             let n = try db.run(
-                "UPDATE orders SET state = 'PENDING', next_retry_at_ms = CASE WHEN change_retries > 0 THEN ?1 ELSE 0 END, change_retries = 0, updated_at_ms = ?1 WHERE state = 'FAILED' AND id = (SELECT MAX(id) FROM orders o2 WHERE o2.media_id = orders.media_id)",
+                "UPDATE orders SET state = 'PENDING', last_error = NULL, next_retry_at_ms = CASE WHEN change_retries > 0 THEN ?1 ELSE 0 END, change_retries = 0, updated_at_ms = ?1 WHERE state = 'FAILED' AND id = (SELECT MAX(id) FROM orders o2 WHERE o2.media_id = orders.media_id)",
                 [.int(clock())]
             )
             try writeAudit(audit)
@@ -848,8 +911,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         return try inTransaction {
             let now = clock()
             try db.run(
-                "INSERT OR IGNORE INTO companion_orders (media_id, primary_hash, companion_hash, state, attempts, pairing_id, origin, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)",
-                [.text(order.mediaId), .text(order.primaryHash), .optText(order.companionHash), .text(order.state.rawValue), .text(order.pairingId), .text(order.origin.rawValue), .int(now), .int(now)]
+                "INSERT OR IGNORE INTO companion_orders (media_id, primary_hash, companion_hash, state, attempts, pairing_id, origin, created_at_ms, updated_at_ms, file_name) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                [.text(order.mediaId), .text(order.primaryHash), .optText(order.companionHash), .text(order.state.rawValue), .text(order.pairingId), .text(order.origin.rawValue), .int(now), .int(now), .optText(order.fileName)]
             )
             if order.origin == .live {
                 // 若存量回填已提前建过同版本的 open 行，新拍高优信号可幂等将其提权为 live（绝不降级 live 或改写终态行）。
@@ -930,7 +993,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         expected: Set<CompanionOrderState>,
         to: CompanionOrderState,
         countAttempt: Bool,
-        companionHash: String?
+        companionHash: String?,
+        failure: SyncFailure?
     ) throws -> Bool {
         guard !expected.isEmpty else { return false }
         if let companionHash, companionHash.isBlank {
@@ -948,8 +1012,11 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
                     throw SQLiteError(code: SQLITE_CONSTRAINT, message: "cannot mark companion order confirmed without companionHash")
                 }
             }
-            var args: [SQLiteValue] = [.text(to.rawValue), .int(clock())]
-            var sql = "UPDATE companion_orders SET state = ?, updated_at_ms = ?"
+            let now = clock()
+            var args: [SQLiteValue] = [.text(to.rawValue), .int(now),
+                .optText(to == .failed ? (failure ?? .unknown).rawValue : nil),
+                to == .confirmed && current.state == .uploading ? .int(now) : .null]
+            var sql = "UPDATE companion_orders SET state = ?, updated_at_ms = ?, last_error = ?, confirmed_at = ?"
             if countAttempt { sql += ", attempts = attempts + 1" }
             if let companionHash {
                 sql += ", companion_hash = ?"
@@ -968,12 +1035,12 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         return try inTransaction {
             if maxAttempts == Int.max {
                 return try db.run(
-                    "UPDATE companion_orders SET state = 'pending', updated_at_ms = ? WHERE state = 'failed'",
+                    "UPDATE companion_orders SET state = 'pending', last_error = NULL, updated_at_ms = ? WHERE state = 'failed'",
                     [.int(clock())]
                 )
             }
             return try db.run(
-                "UPDATE companion_orders SET state = 'pending', updated_at_ms = ? WHERE state = 'failed' AND attempts < ?",
+                "UPDATE companion_orders SET state = 'pending', last_error = NULL, updated_at_ms = ? WHERE state = 'failed' AND attempts < ?",
                 [.int(clock()), .int(Int64(maxAttempts))]
             )
         }
@@ -983,7 +1050,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     public func requeueUploadingCompanionOrders() throws -> Int {
         try inTransaction {
             try db.run(
-                "UPDATE companion_orders SET state = 'pending', updated_at_ms = ? WHERE state = 'uploading'",
+                "UPDATE companion_orders SET state = 'pending', last_error = NULL, updated_at_ms = ? WHERE state = 'uploading'",
                 [.int(clock())]
             )
         }

@@ -5,6 +5,76 @@ import XCTest
 
 final class SourceUnavailableEngineTests: XCTestCase {
 
+    func test2508DeselectedRevokedFolderDoesNotHideOrBlockSelectedRetry() async throws {
+        let folder = FakeMedia()
+        let rig = try Rig(source: { CompositeMediaSource(library: $0, others: [FakeFolderSource("old", media: folder)]) })
+        for n in [1, 2] {
+            let asset = FakePhoto(n: n, modified: 1, size: 2, content: "old-\(n)", generation: 1,
+                                  bucket: "folder:old", idOverride: "folder:old:\(n)")
+            folder.put(asset)
+            try rig.order(asset, n == 1 ? .failed : .confirmed)
+            if n == 2 {
+                _ = try rig.store.upsertCompanionOrder(NewCompanionOrder(mediaId: asset.mediaId, primaryHash: asset.hash,
+                    state: .failed, pairingId: "e1"))
+            }
+        }
+        let good = try rig.order(rig.photo(3, generation: 3), .failed)
+        try rig.advanceG(3)
+        await rig.start()
+        rig.media.scope = ["B7", "folder:old"]
+        let original = try await rig.engine.syncItems()
+        XCTAssertEqual(original.count, 3)
+        folder.lookupThrows.set(SourceUnavailable(reason: "revoked"))
+        let unavailable = try await rig.engine.syncItems()
+        XCTAssertEqual(unavailable.filter(\.sourceUnavailable).map(\.id), original.filter { $0.id.orderId != good.id }.map(\.id))
+        folder.lookups.set([])
+        rig.media.scope = ["B7"]
+        let base = try OrderCounts.read(from: rig.store, missingSourceAckAt: 0, nowMs: 10)
+        let summary = try await rig.engine.withSyncCounts(base, refreshMedia: true)
+        XCTAssertEqual(summary.byState[.failed], 1)
+        XCTAssertEqual(summary.syncSnapshot?.map(\.id.orderId), [good.id])
+        for old in original where old.id.orderId != good.id {
+            let rejected = try await rig.engine.retrySyncItem(old.id)
+            XCTAssertFalse(rejected.accepted)
+        }
+        XCTAssertTrue(folder.lookups.get().isEmpty)
+        let result = try await rig.engine.retrySyncItem(XCTUnwrap(summary.syncSnapshot?.first?.id))
+        XCTAssertTrue(result.accepted)
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.delivery.deliveredIds, [3])
+        XCTAssertEqual(try rig.store.get(good.id)?.state, .confirmed)
+    }
+
+    func test2508SelectedUnavailableSourceIsIsolatedWithoutHidingOtherErrors() async throws {
+        let folder = FakeMedia()
+        let rig = try Rig(source: { CompositeMediaSource(library: $0, others: [FakeFolderSource("old", media: folder)]) })
+        let asset = FakePhoto(n: 1, modified: 1, size: 2, content: "old", generation: 1,
+                              bucket: "folder:old", idOverride: "folder:old:opaque")
+        folder.put(asset)
+        rig.media.scope = ["B7", "folder:old"]
+        let old = try rig.order(asset, .failed)
+        let good = try rig.order(rig.photo(2, generation: 2), .failed)
+        folder.lookupThrows.set(SourceUnavailable(reason: "revoked"))
+        let items = try await rig.engine.syncItems()
+        XCTAssertEqual(items.map(\.id.orderId), [old.id, good.id])
+        XCTAssertTrue(items[0].sourceUnavailable)
+        XCTAssertFalse(items[0].failed)
+        XCTAssertTrue(items[1].failed)
+        XCTAssertNil(items[0].sizeBytes)
+        folder.lookupThrows.set(CancellationError())
+        do { _ = try await rig.engine.syncItems(); XCTFail("取消必须透传") } catch is CancellationError {}
+        folder.lookupThrows.set(SQLiteError(code: 1, message: "lookup failed"))
+        do { _ = try await rig.engine.syncItems(); XCTFail("数据库错误必须透传") } catch is SQLiteError {}
+        folder.lookupThrows.set(nil)
+        var moved = asset
+        moved.bucket = "notSelected"
+        folder.put(moved)
+        let visible = try await rig.engine.syncItems()
+        XCTAssertEqual(visible.map(\.id.orderId), [good.id])
+        let rejected = try await rig.engine.retrySyncItem(items[0].id)
+        XCTAssertFalse(rejected.accepted)
+    }
+
     // 导入抛 SourceUnavailable：进 WAITING/sourceUnavailable，G 不推进、不建行、不计失败、不排探测。
     func testImportThrowingSourceUnavailableWaitsTheWholeFlowWithoutCountingAnything() async throws {
         let rig = try Rig()

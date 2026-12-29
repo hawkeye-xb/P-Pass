@@ -271,7 +271,7 @@ class ARCH14UiProjectionTest {
         assertEquals(FlowCommand.Pause, flowCommandOf(p(GlobalState.RUNNING, item)))
 
         val failed = p(GlobalState.IDLE, failed = 2)
-        assertEquals(BackupUiState.Trouble("flow.failed=2"), backupUiStateOf(failed))
+        assertEquals(BackupUiState.Trouble(2), backupUiStateOf(failed))
         assertEquals(FlowCommand.Retry, flowCommandOf(failed))
 
         assertEquals(BackupUiState.Idle, backupUiStateOf(p(GlobalState.IDLE)))

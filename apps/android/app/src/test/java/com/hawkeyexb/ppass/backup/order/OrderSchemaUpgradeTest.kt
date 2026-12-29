@@ -26,9 +26,46 @@ class OrderSchemaUpgradeTest {
         context.deleteDatabase(name)
     }
 
+    @Test fun displayFieldsSurviveReopenAndOnlyReceiptConfirms() {
+        fun <T> reopen(action: (SqliteOrderStore) -> T): T {
+            val store = SqliteOrderStore.open(context, name) { 1234L }
+            return try { action(store) } finally { store.close() }
+        }
+        val sending = OrderState.TRANSFERRING
+        val failed = OrderState.FAILED
+        val id = reopen { it.insert(NewOrder(1, "v", 7, "h", sending, "pid", fileName = "/private/movie.mp4")).id }
+        reopen {
+            assertEquals("movie.mp4", it.get(id)!!.fileName)
+            assertEquals(null, it.get(id)!!.confirmedAt)
+            assertTrue(it.transition(id, setOf(sending), failed, error = OrderError.READ))
+        }
+        reopen {
+            assertEquals(OrderError.READ, it.get(id)!!.lastError)
+            assertEquals(null, it.get(id)!!.confirmedAt)
+            assertTrue(it.transition(id, setOf(failed), OrderState.PENDING))
+        }
+        reopen {
+            assertEquals(null, it.get(id)!!.lastError)
+            assertTrue(it.transition(id, setOf(OrderState.PENDING), sending))
+            assertEquals(null, it.get(id)!!.confirmedAt)
+            assertTrue(it.transition(id, setOf(sending), OrderState.CONFIRMED, receipt = true))
+        }
+        reopen { assertEquals(1234L, it.get(id)!!.confirmedAt) }
+    }
+
     @Test fun fromV3() = verifyUpgrade(3)
     @Test fun fromV4() = verifyUpgrade(4)
     @Test fun fromV5() = verifyUpgrade(5)
+
+    @Test fun fromV6() = verifyUpgrade(6)
+
+    @Test fun duplicateSecondDisplayColumnRollsBackFirstAndVersion() {
+        createHistoricalOrderDb(context, name, 6)
+        raw().use { it.execSQL("ALTER TABLE orders ADD COLUMN last_error TEXT") }
+        val before = snapshot()
+        assertThrows(SQLiteException::class.java) { upgrade() }
+        assertEquals(before, snapshot())
+    }
 
     private fun verifyUpgrade(version: Int) {
         createHistoricalOrderDb(context, name, version)
@@ -40,18 +77,18 @@ class OrderSchemaUpgradeTest {
                 assertEquals("h$id", row.contentHash)
                 assertEquals("e$id", row.pairingId)
                 assertEquals(version == 3 || id == 2L, row.locationRedacted)
-                assertEquals(0L, row.dateAddedSec)
+                assertEquals(if (version == 6) 17L else 0L, row.dateAddedSec)
             }
             assertEquals(2L, store.currentForMedia(1)!!.id)
         } finally {
             store.close()
         }
         raw().use { db ->
-            assertEquals(6, db.version)
+            assertEquals(7, db.version)
             assertEquals(
                 (1..2).map { id ->
                     val flag = if (version == 3) 1 else id - 1
-                    listOf("$id", "1", "100:10", "7", "h$id", "CONFIRMED", "2", "e$id", "100", "200", "0", "$flag", "0")
+                    listOf("$id", "1", "100:10", "7", "h$id", "CONFIRMED", "2", "e$id", "100", "200", "0", "$flag", if (version == 6) "17" else "0", null, null, null)
                 },
                 db.rows("SELECT * FROM orders ORDER BY id"),
             )
@@ -121,7 +158,7 @@ class OrderSchemaUpgradeTest {
         raw().use { it.execSQL("ALTER TABLE held_skips RENAME TO skip_list") }
         upgrade()
         raw().use {
-            assertEquals(6, it.version)
+            assertEquals(7, it.version)
             assertEquals(listOf(listOf("h1"), listOf("h2")), it.rows("SELECT content_hash FROM orders ORDER BY id"))
         }
     }

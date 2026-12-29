@@ -4,6 +4,7 @@ package com.hawkeyexb.ppass.backup.flow
 import com.hawkeyexb.ppass.backup.order.AuditRecord
 import com.hawkeyexb.ppass.backup.order.GenerationAdvance
 import com.hawkeyexb.ppass.backup.order.LocationVerdict
+import com.hawkeyexb.ppass.backup.order.OrderError
 import com.hawkeyexb.ppass.backup.order.NewOrder
 import com.hawkeyexb.ppass.backup.order.Order
 import com.hawkeyexb.ppass.backup.order.OrderState
@@ -68,7 +69,9 @@ class WriterGuardedOrderStore(private val delegate: OrderStore, private val guar
         advance: GenerationAdvance?,
         scanTo: Long?,
         audit: AuditRecord?,
-    ): Boolean = write { delegate.transition(id, expected, to, countAttempt, contentHash, advance, scanTo, audit) }
+        error: OrderError?,
+        receipt: Boolean,
+    ): Boolean = write { delegate.transition(id, expected, to, countAttempt, contentHash, advance, scanTo, audit, error, receipt) }
     override fun setSourceMissing(id: Long, missing: Boolean, audit: AuditRecord?): Boolean =
         write { delegate.setSourceMissing(id, missing, audit) }
     override fun resolveLocationRedaction(id: Long, verdict: LocationVerdict) = write { delegate.resolveLocationRedaction(id, verdict) }

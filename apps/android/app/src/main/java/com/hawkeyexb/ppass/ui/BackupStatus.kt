@@ -308,10 +308,6 @@ fun lastSuccessOf(ts: Long, now: Long): LastSuccess {
     }
 }
 
-data class TroubleText(val main: String, val detail: String)
-
-fun troubleTextOf(rawError: String, humanBody: String): TroubleText =
-    TroubleText(main = humanBody, detail = rawError.trim())
 
 enum class TimelineFilter { All, LocalOnly, Family }
 

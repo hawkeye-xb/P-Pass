@@ -200,8 +200,8 @@ struct HeroCard: View {
     @ViewBuilder private func transferSlots(_ state: BackupUiState) -> some View {
         let v = app.facts.view
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let quiet = quietSeconds(now: ctx.date)
-            let slow = quiet >= TransferText.slowAfterSeconds
+            let slowSeconds = TransferText.slowSeconds(v, mark: app.transferMark, now: ctx.date)
+            let slow = slowSeconds != nil
             VStack(alignment: .leading, spacing: 0) {
                 if case .fetchingFromICloud(let done, let total, let file, let fraction) = state {
                     Text(file).font(PPFont.sans(13.5, .medium)).foregroundStyle(PPColor.ink60)
@@ -212,14 +212,16 @@ struct HeroCard: View {
                         .font(PPFont.sans(13)).foregroundStyle(PPColor.ink60).lineLimit(1)
                         .reportHeroFrame("hero_progress_line2")
                         .accessibilityIdentifier("hero_progress_line2")
-                } else if case .sending(let done, let total, let file) = state {
-                    Text(file).font(PPFont.sans(13.5, .medium)).foregroundStyle(PPColor.ink60)
+                } else if case .sending(let done, let total, let file) = state, let v {
+                    let stage = TransferText.stage(v)
+                    SyncText(v.currentFileName == nil ? stage : "\(stage) · \(file)")
+                        .font(PPFont.sans(13.5, .medium)).foregroundStyle(PPColor.ink60)
                         .lineLimit(1).truncationMode(.middle)
                         .reportHeroFrame("hero_progress_line1")
                         .accessibilityIdentifier("hero_progress_line1")
-                    Text(slow ? L.f("state_sending_slow", quiet)
-                         : TransferText.bytes(v?.currentBytesSent ?? 0, v?.currentTotalBytes ?? 0)
-                            .map { L.f("state_sending_detail", $0, done, total) } ?? L.f("state_sending", done, total))
+                    let bytes = TransferText.bytes(v.currentBytesSent, v.currentTotalBytes)
+                    SyncText(slowSeconds.map { L.f("state_sending_slow", $0) }
+                         ?? bytes.map { L.f("state_sending_detail", $0, done, total) } ?? L.f("state_sending", done, total))
                         .font(PPFont.sans(13)).foregroundStyle(slow ? PPColor.waiting : PPColor.ink60).lineLimit(1)
                         .reportHeroFrame("hero_progress_line2")
                         .accessibilityIdentifier("hero_progress_line2")
@@ -252,13 +254,6 @@ struct HeroCard: View {
         }
     }
 
-    private func quietSeconds(now: Date) -> Int {
-        guard let m = app.transferMark, m.orderId == app.facts.view?.currentOrderId,
-              m.bytes == app.facts.view?.currentBytesSent else { return 0 }
-        if let v = app.facts.view, TransferText.isFinishing(sent: v.currentBytesSent, total: v.currentTotalBytes) { return 0 }
-        return max(Int(now.timeIntervalSince(m.at)), 0)
-    }
-
     private func statusText(_ s: BackupUiState) -> String? {
         if case .waiting(let r) = s { return L.s(HomeProjection.waitTextKey(r)) }
         if s == .preparing { return L.s("state_preparing") }
@@ -266,7 +261,9 @@ struct HeroCard: View {
         case .noAlbums: return nil
         case .pending(let k): return L.p("state_pending", Int(k))
         case .paused: return L.s("state_paused")
-        case .trouble: return L.s(app.facts.troubleTextKey)
+        case .trouble:
+            if case .trouble(let summary) = s { return summary }
+            return nil
         case .allSafe:
             let allowed = HomeProjection.allSafeTextAllowed(app.access, app.triplet, connection: app.connection,
                                                             missingSource: app.facts.missingSourceUnacknowledged)

@@ -162,7 +162,7 @@ class HomeHeroLayoutComposeTest {
             transferProgress = 0.27f
         }
         compose.waitForIdle()
-        compose.onNodeWithText("IMG_4821.HEIC").assertIsDisplayed()
+        compose.onNodeWithText("${locCtx.getString(R.string.sync_sending)} · IMG_4821.HEIC").assertIsDisplayed()
         compose.onNodeWithText(locCtx.getString(R.string.state_sending_detail, "12.3 / 45.6 MB", 11, 20)).assertIsDisplayed()
         val sendingRowHeight = measureRowHeight()
         val sendCard = compose.onNodeWithTag("hero_card").getBoundsInRoot()

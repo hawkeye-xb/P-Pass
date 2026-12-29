@@ -187,7 +187,7 @@ final class PhotoKitPerfRegressionTests: XCTestCase {
         let coordinator = LiveBackend.FactsCoordinator(
             startMediaWatcher: {},
             readEngineView: { (true, viewBox.get()) },
-            readOrderCounts: { nowMs in
+            readOrderCounts: { nowMs, _ in
                 Result { try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs) }
             },
             readMergedDuplicates: { 0 },

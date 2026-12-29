@@ -434,6 +434,7 @@ data class CurrentItem(
     val fileName: String,
     val bytesSent: Long,
     val totalBytes: Long,
+    val preparing: Boolean = false,
 )
 
 enum class LoopPhase { IDLE, CHECKING, RUNNING }

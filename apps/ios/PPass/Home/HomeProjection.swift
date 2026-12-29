@@ -13,6 +13,7 @@ struct EngineSnapshot: Equatable {
     var currentOrderId: Int64?
     var currentBytesSent: Int64 = 0
     var currentTotalBytes: Int64 = 0
+    var fetchingMediaId: String?
     var fetchingFileName: String?
     var fetchingFromICloud = false
     var fetchingFraction: Double?
@@ -37,6 +38,7 @@ struct EngineSnapshot: Equatable {
                   desktopFreeBytes: view.desktopHealth?.freeBytes,
                   currentOrderId: view.current?.orderId, currentBytesSent: view.current?.bytesSent ?? 0,
                   currentTotalBytes: view.current?.totalBytes ?? 0)
+        fetchingMediaId = view.fetching?.mediaId
         fetchingFileName = view.fetching?.fileName
         fetchingFromICloud = view.fetching?.fromICloud ?? false
         fetchingFraction = view.fetching?.fraction
@@ -45,11 +47,16 @@ struct EngineSnapshot: Equatable {
 
 struct FlowFacts: Equatable {
     var view: EngineSnapshot?
+    var syncSnapshot: [SyncItem]?
     var confirmed: Int64 = 0
     var inScopeTotal: Int64?
     var failed: Int64 = 0
     var waitingForStability: Int64 = 0
-    var troubleTextKey: String { waitingForStability > 0 && failed == waitingForStability ? "state_waiting_for_stability" : "state_trouble" }
+    private var onlyChangingFiles: Bool { waitingForStability > 0 && failed == waitingForStability }
+    var troubleTextKey: String { onlyChangingFiles ? "state_waiting_for_stability" : "state_trouble" }
+    var failureSummary: String {
+        onlyChangingFiles ? L.s(troubleTextKey) : L.f("sync_failed_count", failed)
+    }
     var unfinished: Int64 = 0
     var lastSuccessAt: Int64 = 0
     var lastReachableAt: Int64 = 0
@@ -160,7 +167,7 @@ enum HomeProjection {
     private static func idleState(_ f: FlowFacts, noAlbums: Bool) -> BackupUiState {
         if noAlbums { return .noAlbums }
         if !f.countsReadable { return .idle }
-        if f.failed > 0 { return .trouble("flow.failed=\(f.failed)") }
+        if f.failed > 0 { return .trouble(f.failureSummary) }
         if allDone(f) { return .allSafe(ingested: Int(f.done)) }
         return .idle
     }
@@ -328,9 +335,79 @@ enum HomeProjection {
     }
 }
 
+struct SyncDetailsLoad {
+    private(set) var items: [SyncItem]?
+    var failed = false
+    private var generation = 0
+
+    mutating func begin() -> Int {
+        failed = false
+        generation += 1
+        return generation
+    }
+
+    mutating func receive(_ snapshot: [SyncItem]?) {
+        generation += 1
+        items = snapshot
+        failed = snapshot == nil
+    }
+
+    mutating func finish(_ snapshot: [SyncItem]?, generation: Int) {
+        guard generation == self.generation else { return }
+        receive(snapshot)
+    }
+}
+
+struct SyncRow: Identifiable, Equatable {
+    let id: SyncItem.ID
+    let name: String
+    let size: String
+    let status: String
+    let canRetry: Bool
+
+    init(_ item: SyncItem, view: EngineSnapshot?) {
+        id = item.id
+        name = item.fileName ?? L.s("sync_unknown_name")
+        let primary = item.id.companionId == nil && view?.state == .running
+        let sending = primary && view?.currentOrderId == item.id.orderId
+        let preparing = primary && view?.fetchingMediaId == item.mediaId
+        size = Self.size(item.sizeBytes ?? (sending ? view?.currentTotalBytes : nil))
+        canRetry = item.failed && !item.sourceUnavailable && !sending && !preparing
+        if item.sourceUnavailable { status = L.s("state_waiting_source_unavailable") }
+        else if canRetry { status = Self.reason(item.lastError) }
+        else if item.uploadingCompanion { status = L.s("sync_sending") }
+        else if preparing { status = L.s("sync_preparing_label") }
+        else if sending, let view { status = TransferText.stage(view) }
+        else { status = L.s("sync_waiting") }
+    }
+
+    static func size(_ bytes: Int64?) -> String {
+        guard let bytes, bytes > 0 else { return L.s("sync_unknown_size") }
+        return L.byteCount(bytes)
+    }
+
+    static func reason(_ failure: SyncFailure?) -> String {
+        switch failure {
+        case .read: return L.s("sync_error_read")
+        case .waitingForStability: return L.s("state_waiting_for_stability")
+        case .save: return L.s("sync_error_save")
+        case .connection: return L.s("sync_error_connection")
+        case .unknown, nil: return L.s("sync_error_unknown")
+        }
+    }
+}
+
 enum TransferText {
+    static func stage(_ view: EngineSnapshot) -> String {
+        if view.currentFileName == nil, let name = view.fetchingFileName {
+            return L.f("sync_preparing", name)
+        }
+        return L.s(isFinishing(sent: view.currentBytesSent, total: view.currentTotalBytes) ? "sync_saving" : "sync_sending")
+    }
+
     static func bytes(_ sent: Int64, _ total: Int64) -> String? {
-        guard total > 0 else { return nil }
+        guard total > 0 else { return sent > 0 ? L.byteCount(sent) : nil }
+        if total < 1000 { return "\(min(max(sent, 0), total)) / \(total) B" }
         let (div, unit): (Double, String) = total >= 1_000_000_000 ? (1e9, "GB") : total >= 1_000_000 ? (1e6, "MB") : (1e3, "KB")
         func fmt(_ v: Int64) -> String {
             if v <= 0 { return "0" }
@@ -342,6 +419,16 @@ enum TransferText {
 
     static let slowAfterSeconds = 15
 
+    /// 以同一帧的进度决定慢速文案和颜色，电脑保存时不计传输静默。
+    static func slowSeconds(_ view: EngineSnapshot?, mark: (orderId: Int64, bytes: Int64, at: Date)?, now: Date) -> Int? {
+        guard let view, let mark, mark.orderId == view.currentOrderId,
+              mark.bytes == view.currentBytesSent,
+              !isFinishing(sent: view.currentBytesSent, total: view.currentTotalBytes) else { return nil }
+        let seconds = Int(now.timeIntervalSince(mark.at))
+        return seconds >= slowAfterSeconds ? seconds : nil
+    }
+
+
     static func isFinishing(sent: Int64, total: Int64) -> Bool { total > 0 && sent >= total }
 }
 
@@ -350,6 +437,7 @@ extension FlowFacts {
         var f = self
         switch counts {
         case .success(let c):
+            f.syncSnapshot = c.syncSnapshot
             f.countsReadable = true
             f.confirmed = c.confirmed
             f.waitingForStability = c.waitingForStability
@@ -360,6 +448,7 @@ extension FlowFacts {
             f.skippedByUser = c.byState[.skippedByUser] ?? 0
             f.missingSourceAcknowledged = c.missingSourceAcknowledged
         case .failure:
+            f.syncSnapshot = nil
             f.waitingForStability = 0
             f.countsReadable = false
             f.confirmed = 0; f.failed = 0; f.unfinished = 0; f.lastSuccessAt = 0

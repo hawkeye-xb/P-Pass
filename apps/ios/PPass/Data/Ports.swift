@@ -576,6 +576,9 @@ protocol BackupEngine: AnyObject {
     /// 返回实际登记张数（0 表示未登记，决定页据此判断决定是否完成）。
     @discardableResult
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int
+    var syncPairingId: String? { get }
+    func syncItems() async throws -> [SyncItem]
+    func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool
     func retryFailed() async throws
     func remainingSnapshot() async throws -> RemainingSnapshot
     /// nil = 当前状态不允许取消；抛出 = 执行出错。
@@ -614,6 +617,9 @@ protocol BackupEngine: AnyObject {
 }
 
 extension BackupEngine {
+    var syncPairingId: String? { nil }
+    func syncItems() async throws -> [SyncItem] { throw CocoaError(.featureUnsupported) }
+    func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool { throw CocoaError(.featureUnsupported) }
     func wakeForUserAction() async { await wake() }
     func continuedBackupBanner() -> ContinuedBackupBannerState { .hidden }
     @discardableResult

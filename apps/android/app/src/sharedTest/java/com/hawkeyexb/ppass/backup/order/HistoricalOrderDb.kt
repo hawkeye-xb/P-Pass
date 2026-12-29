@@ -33,6 +33,11 @@ fun createHistoricalOrderDb(context: Context, name: String, version: Int) {
         db.execSQL("INSERT INTO skip_list VALUES (3,7,'300:30',300)")
         db.execSQL("INSERT INTO volume_state VALUES ('external',42,8,'v')")
         db.execSQL("INSERT INTO meta VALUES ('scan_cursor','123')")
+        if (version == 6) {
+            db.execSQL("ALTER TABLE orders ADD COLUMN date_added_sec INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE skip_list ADD COLUMN date_added_sec INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("UPDATE orders SET date_added_sec=17")
+        }
         db.version = version
     }
 }

@@ -39,6 +39,28 @@ class CleanupProjectionAndExecutorTest {
     private val now = 1_800_000_000_000L
     private val day = CLEANUP_DAY_MS
 
+    @Test fun confirmedAtAndEmptyDetailsNeverBypassMissingFileCheck() = runTest {
+        val row = order(1).copy(confirmedAt = now)
+        val details = com.hawkeyexb.ppass.backup.flow.SyncRowIndex().project(listOf(row), "pair", com.hawkeyexb.ppass.backup.BackupScope(setOf(10L), null)) { error("confirmed") }
+        assertTrue(details.isEmpty())
+        val pool = buildCleanupLocalPool(nowMs = now, scopeBucketIds = setOf(10L), orders = listOf(row),
+            orderMedia = mapOf(1L to media(1)), savedEntries = emptyMap(), savedMediaByUri = emptyMap())
+        val candidate = CleanupProjection(pool, osSupported = true).eligibilityForHash(hash('a')).candidate!!
+        var checks = 0
+        val executor = SafeCleanupExecutor<List<String>>(
+            sdkInt = TRASH_MIN_API, checkCapability = {},
+            verifyBatch = { chunk, _ ->
+                checks++
+                AssetVerifyPresentReply(emptyList(), chunk, VerifyBinding("pair", "a".repeat(32), "b".repeat(32), "c".repeat(64)))
+            },
+            submit = { error("must not submit") }, launch = { error("must not trash") },
+            probeTrashedIds = { error("must not probe") }, release = { error("must not release") },
+        )
+        val failure = runCatching { executor.submit(listOf(candidate)) }.exceptionOrNull()
+        assertEquals(CleanupFailure.NOTHING_VERIFIED, (failure as? CleanupAbort)?.failure)
+        assertEquals(1, checks)
+    }
+
     private fun hash(ch: Char): String = ch.toString().repeat(64)
 
     private fun order(

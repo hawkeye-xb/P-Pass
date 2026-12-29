@@ -772,7 +772,7 @@ fun PPassApp() {
         )
 
         is Screen.Home -> {
-            val holder = remember { BackupUiStateHolder(context, client, identity, s.pairing) }
+            val holder = remember(s.pairing.pairingId) { BackupUiStateHolder(context, client, identity, s.pairing) }
             DisposableEffect(holder) {
                 onDispose { holder.dispose() }
             }
@@ -1186,6 +1186,12 @@ fun PPassApp() {
                         acknowledgedMissingSourceCount = holder.acknowledgedMissingSourceCount.value,
                         transferProgress = holder.transferProgress.value,
                         transferRow = holder.transferRow.value,
+                        syncPairingId = s.pairing.pairingId,
+                        syncRows = holder.projection.value?.details,
+                        syncCurrent = holder.projection.value?.current,
+                        syncFailed = holder.projection.value?.failed ?: 0,
+                        onOpenSyncDetails = holder::refreshSyncDetails,
+                        onRetryOne = holder::retryOne,
                         cancelRemainingCount = holder.cancelRemainingCount.value,
                         onRequestCancelRemaining = { holder.requestCancelRemaining() },
                         cancelConfirmCount = holder.cancelConfirmCount.value,

@@ -80,6 +80,9 @@ data class Order(
      * schema v6 之前建的行是 0（「从今天起」时不在范围里——它们本来就是以前的照片）。
      */
     val dateAddedSec: Long = 0L,
+    val fileName: String? = null,
+    val lastError: OrderError? = null,
+    val confirmedAt: Long? = null,
 )
 
 /**
@@ -121,12 +124,19 @@ data class NewOrder(
     val locationRedacted: Boolean = false,
     /** 见 [Order.dateAddedSec]。 */
     val dateAddedSec: Long = 0L,
+    val fileName: String? = null,
+    val receipt: Boolean = false,
 ) {
     init {
         require(sourceVersion.isNotBlank()) { "sourceVersion must not be blank" }
         require(contentHash == null || contentHash.isNotBlank()) { "contentHash must be null or non-blank" }
     }
 }
+
+enum class OrderError { READ, CONNECTION, SAVE, UNKNOWN }
+
+internal fun String?.displayNameOnly(): String? =
+    this?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
 
 /** 「取消剩余」边界里的一张：MediaStore 里的一张照片（弹窗那一刻它还是待办）。 */
 data class SkipTarget(
@@ -241,6 +251,8 @@ interface OrderStore {
         advance: GenerationAdvance? = null,
         scanTo: Long? = null,
         audit: AuditRecord? = null,
+        error: OrderError? = null,
+        receipt: Boolean = false,
     ): Boolean
 
     /**

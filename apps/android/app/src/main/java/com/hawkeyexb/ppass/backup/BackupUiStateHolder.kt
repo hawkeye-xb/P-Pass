@@ -17,6 +17,8 @@ import com.hawkeyexb.ppass.backup.flow.EngineView
 import com.hawkeyexb.ppass.backup.flow.FlowCommand
 import com.hawkeyexb.ppass.backup.flow.FlowDeliveryPairingLoss
 import com.hawkeyexb.ppass.backup.flow.FlowProjection
+import com.hawkeyexb.ppass.backup.flow.RetryKey
+import com.hawkeyexb.ppass.backup.flow.SyncRowIndex
 import com.hawkeyexb.ppass.backup.flow.MissingSourceNotice
 import com.hawkeyexb.ppass.backup.flow.PairingId
 import com.hawkeyexb.ppass.backup.flow.RemainingSnapshot
@@ -204,6 +206,7 @@ class BackupUiStateHolder internal constructor(
     private val refreshPending = AtomicBoolean(false)
     private val pendingRefresh = AtomicBoolean(false)
     private val pendingRecount = AtomicBoolean(false)
+    private val pendingDetailCheck = AtomicBoolean(false)
     @Volatile private var foregroundActive = false
     @Volatile private var inScopeTotal: Long? = null
     @Volatile private var existingBuckets: Set<Long>? = null
@@ -385,6 +388,16 @@ class BackupUiStateHolder internal constructor(
         }
     }
 
+    /** SAF 没有相册变更通知。打开明细时复核开放项，不重新扫描相册。 */
+    internal fun refreshSyncDetails() {
+        pendingDetailCheck.set(true)
+        scheduleRefresh(recount = false)
+    }
+
+    internal fun retryOne(key: RetryKey) = command("retry-one") {
+        check(key.pairingId == pairing.pairingId && gateway?.retryOne(key) == true)
+    }
+
     fun backupNow() {
         val c = _projection.value?.let(::flowCommandOf) ?: FlowCommand.Wake
         command(c.name.lowercase()) {
@@ -456,7 +469,10 @@ class BackupUiStateHolder internal constructor(
         val p = factsOrUnreadable(
             total, view,
             onUnreadable = { e -> if (!countsUnreadableLogged) PLog.w(TAG, "home-facts: order counts unreadable", e) },
-        ) { g.facts(bucketIds, total, sinceSec) }
+        ) {
+            if (pendingDetailCheck.getAndSet(false) || recount) g.invalidateSyncRows()
+            g.facts(bucketIds, total, sinceSec)
+        }
         countsUnreadableLogged = !p.countsReadable
         return p
     }
@@ -564,6 +580,8 @@ internal interface EngineGateway {
     suspend fun cancelRemaining(snapshot: RemainingSnapshot)
     suspend fun restoreSkipped()
     suspend fun retryFailed()
+    fun invalidateSyncRows()
+    suspend fun retryOne(key: RetryKey): Boolean
     fun onMediaChanged()
     fun close()
 }
@@ -586,6 +604,7 @@ internal fun engineGatewayFor(runtime: AndroidFlowRuntime): EngineGateway = Engi
 private class EngineViewGateway(private val runtime: AndroidFlowRuntime) : EngineGateway {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val engine get() = runtime.engine
+    private val syncRows = SyncRowIndex()
 
     override val view: StateFlow<EngineView?> =
         combine(engine.view, engine.pendingKnown, ::visibleEngineView)
@@ -594,7 +613,11 @@ private class EngineViewGateway(private val runtime: AndroidFlowRuntime) : Engin
     override val revision: Flow<Long> = engine.revision
 
     override fun facts(bucketIds: Set<Long>?, inScopeTotal: Long?, sinceSec: Long?): FlowProjection =
-        FlowProjection.facts(runtime.store, runtime.control, bucketIds, inScopeTotal, view = null, sinceSec = sinceSec, scopeTimeOf = runtime.scopeTimeOf)
+        FlowProjection.facts(
+            runtime.store, runtime.control, bucketIds, inScopeTotal, view = null,
+            sinceSec = sinceSec, scopeTimeOf = runtime.scopeTimeOf,
+            details = engine.syncDetails(syncRows).filter { it.key.pairingId == runtime.pairingId },
+        )
 
     override suspend fun pause() {
         engine.pause().await()
@@ -613,6 +636,9 @@ private class EngineViewGateway(private val runtime: AndroidFlowRuntime) : Engin
     override suspend fun restoreSkipped() {
         engine.restoreSkipped().await()
     }
+
+    override fun invalidateSyncRows() = syncRows.invalidate()
+    override suspend fun retryOne(key: RetryKey) = engine.retryOne(key).await()
 
     override suspend fun retryFailed() {
         engine.retryFailed().await()
@@ -633,6 +659,8 @@ internal fun factsOrUnreadable(
 ): FlowProjection =
     try {
         read().copy(view = view)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         onUnreadable(e)
         FlowProjection.unreadable(inScopeTotal, view)

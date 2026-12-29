@@ -74,7 +74,7 @@ final class LiveBackend: @unchecked Sendable {
     final class FactsCoordinator: @unchecked Sendable {
         private let startMediaWatcher: @Sendable () -> Void
         private let readEngineView: @Sendable () async -> (known: Bool, view: EngineView)
-        private let readOrderCounts: @Sendable (_ nowMs: Int64) -> Result<OrderCounts, Error>
+        private let readOrderCounts: @Sendable (_ nowMs: Int64, _ refreshMedia: Bool) async -> Result<OrderCounts, Error>
         private let readMergedDuplicates: @Sendable () -> Int
         private let readLastReachableAt: @Sendable () -> Int64
         private let syncPairingLost: @Sendable () -> Void
@@ -91,7 +91,7 @@ final class LiveBackend: @unchecked Sendable {
         init(
             startMediaWatcher: @escaping @Sendable () -> Void,
             readEngineView: @escaping @Sendable () async -> (known: Bool, view: EngineView),
-            readOrderCounts: @escaping @Sendable (_ nowMs: Int64) -> Result<OrderCounts, Error>,
+            readOrderCounts: @escaping @Sendable (_ nowMs: Int64, _ refreshMedia: Bool) async -> Result<OrderCounts, Error>,
             readMergedDuplicates: @escaping @Sendable () -> Int,
             readLastReachableAt: @escaping @Sendable () -> Int64,
             syncPairingLost: @escaping @Sendable () -> Void,
@@ -116,7 +116,7 @@ final class LiveBackend: @unchecked Sendable {
 
         func refreshEngineState() async {
             let (known, view) = await readEngineView()
-            let counts = readOrderCounts(nowMs())
+            let counts = await readOrderCounts(nowMs(), false)
             let mergedDuplicates = readMergedDuplicates()
             let backgroundRefresh = await readBackgroundRefresh()
             let cachedTotal = cacheLock.withLock { cachedInScopeTotal }
@@ -137,7 +137,7 @@ final class LiveBackend: @unchecked Sendable {
                 return mediaRefreshGeneration
             }
             let (known, view) = await readEngineView()
-            let counts = readOrderCounts(nowMs())
+            let counts = await readOrderCounts(nowMs(), true)
             let inScopeTotal = await fetchInScopeTotal()
             cacheLock.withLock {
                 if mediaRefreshGeneration == generation {
@@ -502,6 +502,7 @@ final class LiveBackend: @unchecked Sendable {
                 sourceAlbumResolver.resolve(source: nil, bucketId: order.bucketId)
             },
             isEngineBusy: { leaseCoordinator.isPrimaryPreempting },
+            onOrdersChanged: { await model.triggerEngineRefresh() },
             logger: logger
         )
         leaseCoordinator.setOnPrimaryPreempt {
@@ -527,6 +528,8 @@ final class LiveBackend: @unchecked Sendable {
             afterCycle: {
                 photoSource.invalidateScopeCache()
                 await FlowWiring.afterCycle(dispatcher: audit)()
+            },
+            afterRegularCycle: {
                 // 主图轮结束后补传/跟进已确认 Live Photo 的配对 MOV（仍受停备与自动备份总开关硬门禁约束）。
                 Task.detached(priority: .utility) {
                     _ = await backfill.runIfAllowed(isForeground: window.isAppActive)
@@ -636,10 +639,14 @@ final class LiveBackend: @unchecked Sendable {
         factsCoordinator = FactsCoordinator(
             startMediaWatcher: { [weak self] in self?.mediaWatcher.start() },
             readEngineView: { [engine] in (await engine.pendingKnown, await engine.view) },
-            readOrderCounts: { [orders = self.orders, control = self.control, logger] nowMs in
-                let counts = Result { try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs) }
-                if case .failure(let error) = counts { logger.log("home-facts: order counts unreadable: \(error)") }
-                return counts
+            readOrderCounts: { [orders = self.orders, control = self.control, logger] nowMs, refresh in
+                do {
+                    let base = try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs)
+                    return .success(try await engine.withSyncCounts(base, refreshMedia: refresh))
+                } catch {
+                    logger.log("home-facts: order counts unreadable: \(error)")
+                    return .failure(error)
+                }
             },
             readMergedDuplicates: { [orders = self.orders, media, folders = folderRegistry] in
                 let savedScope = try? media.savedScope()
@@ -2036,6 +2043,30 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             total: batchSummary?.total ?? 0,
             baselineFailed: batchSummary?.failed ?? 0
         )
+    }
+
+    var syncPairingId: String? {
+        guard let pair = backend.pairingStore.load(), !pair.lost else { return nil }
+        return pair.pairingId
+    }
+
+    func syncItems() async throws -> [SyncItem] {
+        try await backend.engine.syncItems()
+    }
+
+    func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool {
+        guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
+        return try await command("retrySyncItem") {
+            let result = try await backend.engine.retrySyncItem(id)
+            guard result.accepted else { return false }
+            if let generation = result.generation {
+                backend.continuedCycleTracker.markExplicit(cycleGeneration: generation)
+                await backend.requestContinuedBackup(origin: .foregroundUserAction, cycleGeneration: generation)
+            } else if let clip = id.companionId, !backend.control.paused() {
+                _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive, retryOnly: clip, expectedPrimaryId: id.orderId)
+            }
+            return true
+        }
     }
 
     func retryFailed() async throws {

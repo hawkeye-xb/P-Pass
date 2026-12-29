@@ -9,6 +9,7 @@ import com.hawkeyexb.ppass.backup.order.MediaSnapshot
 import com.hawkeyexb.ppass.backup.order.MediaSnapshotSource
 import com.hawkeyexb.ppass.backup.order.NewOrder
 import com.hawkeyexb.ppass.backup.order.Order
+import com.hawkeyexb.ppass.backup.order.OrderError
 import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.backup.order.OrderStore
 import com.hawkeyexb.ppass.backup.order.SkipTarget
@@ -58,6 +59,8 @@ internal class FlowEngine(
     private val conditions: () -> Conditions,
     /** 备份范围 = 相册 + 开始时间。 */
     private val inScope: (bucketId: Long, dateAddedSec: Long, mediaId: Long) -> Boolean,
+    /** 不查询单项素材的当前选择快照，供摘要与明细先过滤未选来源。 */
+    private val syncScope: () -> com.hawkeyexb.ppass.backup.BackupScope?,
     /** 当前配对 id；null = 未配对。 */
     private val pairingId: () -> PairingId?,
     /** 单写者 scope。 */
@@ -363,7 +366,35 @@ internal class FlowEngine(
         restored
     }
 
-    /** 用户点「重试」：当前 FAILED 改回待传输（不受兜底次数上限），然后叫醒循环。 */
+    /** 首页和明细共用同一批有效订单，由 IO 线程增量读取元数据；查库期间换配对则丢弃快照。 */
+    fun syncDetails(index: SyncRowIndex = SyncRowIndex()): List<SyncRow> {
+        val pid = pairingId() ?: return emptyList()
+        val selected = syncScope() ?: return emptyList()
+        val rows = index.project(store.currentInStates(OPEN), pid.value, selected, media::lookup)
+        return if (pid == pairingId()) rows else emptyList()
+    }
+
+    /** IO 返回后在同一写者上复核；不以文件名或列表位置认领订单。 */
+    fun retryOne(key: RetryKey): Deferred<Boolean> = scope.async {
+        if (pairingId()?.value != key.pairingId) return@async false
+        val candidate = store.currentForMedia(key.mediaId) ?: return@async false
+        if (candidate.retryKey() != key || candidate.state != OrderState.FAILED) return@async false
+        if (syncScope()?.buckets?.contains(candidate.bucketId) != true) return@async false
+        val snapshot = withContext(io) { media.lookup(key.mediaId)?.snapshot } ?: return@async false
+        if (snapshot.mediaId != key.mediaId || snapshot.sourceVersion != key.sourceVersion || !inScope(snapshot.bucketId, snapshot.dateAddedSec, key.mediaId)) return@async false
+        val row = store.currentForMedia(key.mediaId) ?: return@async false
+        if (row.retryKey() != key || pairingId()?.value != key.pairingId) return@async false
+        val changed = store.transition(key.id, setOf(OrderState.FAILED), OrderState.PENDING,
+            audit = audit(AuditKinds.ROUND_CONTROLLED, mapOf("action" to "retry", "queueSequence" to key.id.toString())))
+        if (changed) {
+            bump()
+            // 单条受理只唤醒待传队列，不触发全量对账重试其他失败项。
+            onTrigger(TriggerReason.MANUAL)
+        }
+        changed
+    }
+
+    /** 首页批量重试沿用原有入口，明细单条重试不走这里。 */
     fun retryFailed(): Deferred<Int> = scope.async {
         val n = store.retryFailed(audit(AuditKinds.ROUND_CONTROLLED, mapOf("action" to "retry")))
         bump()
@@ -814,7 +845,12 @@ internal class FlowEngine(
                 log.log("order ${item.order.id} picked twice in one round; stopping to avoid a spin")
                 return null
             }
-            when (val step = process(item, round, pid)) {
+            val step = try {
+                process(item, round, pid)
+            } finally {
+                _status.update { it.copy(current = null) }
+            }
+            when (step) {
                 StepResult.Next -> Unit
                 is StepResult.Exit -> return step.reason
             }
@@ -1003,6 +1039,7 @@ internal class FlowEngine(
         val ownership = ownershipForImport(pid)
             ?: return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
         store.mark(item.id, PickedState.TRANSFERRING)
+        _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(item.queueSequence, item.fileName, 0, 0, preparing = true))
         val imported = try {
             runImportWithHandoff { importer.importPicked(item.uri, ownership) }
         } catch (cancelled: CancellationException) {
@@ -1037,7 +1074,7 @@ internal class FlowEngine(
             revokeEpoch = handle.revokeEpoch,
         )
         return withHeldImport(handle) {
-            _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(item.queueSequence, item.fileName, 0L, imported.sizeBytes))
+            _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(item.queueSequence, item.fileName, 0L, imported.sizeBytes, preparing = false))
             val outcome = when (val attempt = deliverWithRetries(request, round, logItemRetry = false)) {
                 is DeliveryAttemptResult.Outcome -> attempt.outcome
                 is DeliveryAttemptResult.Stop -> return@withHeldImport StepResult.Exit(attempt.reason)
@@ -1123,7 +1160,7 @@ internal class FlowEngine(
                         null -> Unit
                         SupersedeOutcome.Replaced -> {
                             store.insert(
-                                NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.CONFIRMED, pid.value, locationRedacted = false, dateAddedSec = order.dateAddedSec),
+                                NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.CONFIRMED, pid.value, locationRedacted = false, dateAddedSec = order.dateAddedSec, fileName = details.fileName, receipt = true),
                             )
                             bump()
                             log.log("media ${order.mediaId}: desktop copy ${old.take(8)} replaced by the original ${hash.take(8)}")
@@ -1217,11 +1254,12 @@ internal class FlowEngine(
         val version = details.snapshot.sourceVersion
         val bucket = details.snapshot.bucketId
         val added = details.snapshot.dateAddedSec
+        _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(-snapshot.mediaId, details.fileName, 0, details.sizeBytes, preparing = true))
         val (imported, failure) = importWithRetry(details, ownership)
         when (imported) {
             null -> {
                 // 读不出来（两次）：记一次失败（有上限），游标照常推进，不在这张上打转。
-                val row = store.insert(NewOrder(snapshot.mediaId, version, bucket, null, OrderState.TRANSFERRING, pid.value, dateAddedSec = added))
+                val row = store.insert(NewOrder(snapshot.mediaId, version, bucket, null, OrderState.TRANSFERRING, pid.value, dateAddedSec = added, fileName = details.fileName))
                 fail(row, progress, failure)
                 return StepResult.Next
             }
@@ -1233,7 +1271,7 @@ internal class FlowEngine(
                 // MediaStore 还列着、文件读不到：记「源已删」（同版本即结局，不再算待办），游标推进。
                 val fact = itemAudit(AuditKinds.ITEM_SOURCE_MISSING, snapshot.mediaId, mapOf("mediaId" to snapshot.mediaId.toString()))
                 store.insert(
-                    NewOrder(snapshot.mediaId, version, bucket, null, OrderState.SKIPPED_SOURCE_MISSING, pid.value, dateAddedSec = added),
+                    NewOrder(snapshot.mediaId, version, bucket, null, OrderState.SKIPPED_SOURCE_MISSING, pid.value, dateAddedSec = added, fileName = details.fileName),
                     advance = progress.advance,
                     scanTo = progress.scanTo,
                     audit = fact,
@@ -1248,7 +1286,7 @@ internal class FlowEngine(
                 val handle = imported.handle
                 return withHeldImport(handle) {
                     val row = store.insert(
-                        NewOrder(snapshot.mediaId, version, bucket, handle.contentHash, OrderState.TRANSFERRING, pid.value, imported.locationRedacted, added),
+                        NewOrder(snapshot.mediaId, version, bucket, handle.contentHash, OrderState.TRANSFERRING, pid.value, imported.locationRedacted, added, details.fileName),
                     )
                     bump()
                     deliverAndCommit(row, handle, details, progress, round, pid)
@@ -1280,6 +1318,7 @@ internal class FlowEngine(
             }
             return StepResult.Next
         }
+        _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(order.id, details.fileName, 0, details.sizeBytes, preparing = true))
         val (imported, failure) = importWithRetry(details, ownership)
         val current = when (imported) {
             null -> {
@@ -1306,7 +1345,7 @@ internal class FlowEngine(
                     return@withHeldImport StepResult.Next
                 }
                 val row = store.insert(
-                    NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.TRANSFERRING, pid.value, current.locationRedacted, details.snapshot.dateAddedSec),
+                    NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.TRANSFERRING, pid.value, current.locationRedacted, details.snapshot.dateAddedSec, details.fileName),
                 )
                 bump()
                 return@withHeldImport deliverAndCommit(row, handle, details, Progress(), round, pid)
@@ -1352,7 +1391,7 @@ internal class FlowEngine(
             importId = handle.importId,
             revokeEpoch = handle.revokeEpoch,
         )
-        _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(order.id, details.fileName, 0L, details.sizeBytes))
+        _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(order.id, details.fileName, 0L, details.sizeBytes, preparing = false))
         val outcome = when (val attempt = deliverWithRetries(request, round)) {
             is DeliveryAttemptResult.Outcome -> attempt.outcome
             is DeliveryAttemptResult.Stop -> return StepResult.Exit(attempt.reason)
@@ -1380,6 +1419,7 @@ internal class FlowEngine(
                         order.id,
                         setOf(OrderState.TRANSFERRING),
                         OrderState.CONFIRMED,
+                        receipt = true,
                         advance = progress.advance,
                         scanTo = progress.scanTo,
                         // 同一次事务落库：CONFIRMED、hash 映射、游标推进与确认审计。
@@ -1459,6 +1499,7 @@ internal class FlowEngine(
         var itemRetries = 0
         var pathRetries = 0
         while (true) {
+            if (itemRetries + pathRetries > 0) _status.update { it.copy(current = it.current?.copy(bytesSent = 0)) }
             val outcome = deliverOnce(request)
             when {
                 outcome is DeliveryOutcome.ItemFailure && !outcome.permanent && itemRetries == 0 -> {
@@ -1514,12 +1555,19 @@ internal class FlowEngine(
     private fun fail(order: Order, progress: Progress, reason: String) {
         // 故意不在这里调用失败通知（FailureNotifier 代码保留供后续按分类启用）：当前兜底对账可自愈多数单张失败；
         // 结构测试 ARCH14UiWiringTest 锁定 main 中无 postFailure 调用点。
-        val fact = itemAudit(AuditKinds.ITEM_ATTENTION, order.mediaId, mapOf("reason" to reason, "queueSequence" to order.id.toString()))
+        val code = when (reason.substringBefore(':')) {
+            "import", "provider" -> OrderError.READ
+            "rejected", "pushed", "receipt_mismatch" -> OrderError.SAVE
+            "connection" -> OrderError.CONNECTION
+            else -> OrderError.UNKNOWN
+        }
+        val fact = itemAudit(AuditKinds.ITEM_ATTENTION, order.mediaId, mapOf("reason" to code.name, "queueSequence" to order.id.toString()))
         if (store.transition(
                 order.id,
                 setOf(OrderState.TRANSFERRING),
                 OrderState.FAILED,
                 countAttempt = true,
+                error = code,
                 advance = progress.advance,
                 scanTo = progress.scanTo,
                 audit = fact,
@@ -1568,7 +1616,7 @@ internal class FlowEngine(
                 }
                 val fact = audit(AuditKinds.RECONCILIATION_RESOLVED, mapOf("disposition" to "REUPLOAD", "contentHash" to hash))
                 store.insert(
-                    NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.PENDING, order.pairingId, order.locationRedacted, order.dateAddedSec),
+                    NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.PENDING, order.pairingId, order.locationRedacted, order.dateAddedSec, order.fileName),
                     audit = fact,
                 )
                 countPersisted(fact)
@@ -1600,7 +1648,8 @@ internal class FlowEngine(
             if (!inScope(snapshot.bucketId, snapshot.dateAddedSec, snapshot.mediaId)) continue
             if (!needsNewOrder(snapshot)) continue
             // 与脏扫描建行同一判定（needsNewOrder 幂等：同轮扫到也不重复）；PENDING = 还没导入，交给 retry 取件。
-            store.insert(NewOrder(snapshot.mediaId, snapshot.sourceVersion, snapshot.bucketId, null, OrderState.PENDING, pid.value, dateAddedSec = snapshot.dateAddedSec))
+            val name = withContext(io) { media.lookup(snapshot.mediaId) }?.takeIf { it.snapshot.sourceVersion == snapshot.sourceVersion }?.fileName
+            store.insert(NewOrder(snapshot.mediaId, snapshot.sourceVersion, snapshot.bucketId, null, OrderState.PENDING, pid.value, dateAddedSec = snapshot.dateAddedSec, fileName = name))
             log.log("folder ${snapshot.mediaId}: enrolled ${snapshot.sourceVersion}")
         }
         bump()

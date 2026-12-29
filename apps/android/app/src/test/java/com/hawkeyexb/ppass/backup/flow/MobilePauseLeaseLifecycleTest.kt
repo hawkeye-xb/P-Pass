@@ -527,6 +527,7 @@ private class RealAndroidFlowHarness(
         scheduler = scheduler,
         control = control,
         conditions = { Conditions(paired = currentPairingId.get() != null) },
+        syncScope = { null },
         inScope = { _, _, _ -> true },
         pairingId = { currentPairingId.get() },
         scope = scope,

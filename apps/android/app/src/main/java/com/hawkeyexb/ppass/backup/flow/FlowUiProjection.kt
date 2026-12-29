@@ -26,6 +26,7 @@ data class FlowProjection(
     val skippedByUserTotal: Long = 0L,
     /** 账本计数是否成功读取；false 表示计数字段为占位 0（不得据此判完成或失败）。 */
     val countsReadable: Boolean = true,
+    val details: List<SyncRow>? = null,
 ) {
     val state: GlobalState get() = view?.state ?: GlobalState.IDLE
 
@@ -68,22 +69,26 @@ data class FlowProjection(
             view: EngineView?,
             sinceSec: Long? = null,
             scopeTimeOf: ScopeTimeOf? = null,
+            details: List<SyncRow>? = null,
         ): FlowProjection {
-            val scoped = store.countCurrentByState(bucketIds, sinceSec, scopeTimeOf)
-            val all = if (bucketIds == null && sinceSec == null) scoped else store.countCurrentByState(null)
+            // 已有明细时不再用计数查询重读开放项，避免失权来源破坏其他来源的摘要。
+            val scoped = if (details == null) store.countCurrentByState(bucketIds, sinceSec, scopeTimeOf) else emptyMap()
+            val skipped = if (details == null) scoped[OrderState.SKIPPED_BY_USER] ?: 0L
+                else store.countSkipped(bucketIds, sinceSec, scopeTimeOf)
             val ackAt = control.missingSourceAckAt()
             return FlowProjection(
                 view = view,
                 confirmed = store.countConfirmedPresent(bucketIds, sinceSec, scopeTimeOf),
                 inScopeTotal = inScopeTotal,
-                failed = all[OrderState.FAILED] ?: 0L,
-                unfinished = OrderState.entries.filter { it.isOpen }.sumOf { all[it] ?: 0L },
+                details = details,
+                failed = details?.count { it.failure != null }?.toLong() ?: scoped[OrderState.FAILED] ?: 0L,
+                unfinished = details?.size?.toLong() ?: OrderState.entries.filter { it.isOpen }.sumOf { scoped[it] ?: 0L },
                 lastSuccessAt = store.lastConfirmedAtMs(),
                 missingSourceUnacknowledged = store.countSourceMissingSkipped(afterMs = ackAt),
                 missingSourceAcknowledged = if (ackAt > 0) store.countSourceMissingSkipped(afterMs = 0L, upToMs = ackAt) else 0L,
                 fgsBlock = control.fgsBlock(),
-                skippedByUser = scoped[OrderState.SKIPPED_BY_USER] ?: 0L,
-                skippedByUserTotal = all[OrderState.SKIPPED_BY_USER] ?: 0L,
+                skippedByUser = skipped,
+                skippedByUserTotal = if (bucketIds == null && sinceSec == null) skipped else store.countSkipped(),
             )
         }
 
@@ -96,9 +101,11 @@ data class FlowProjection(
             inScopeTotal: Long?,
             remaining: Long? = null,
             scopeTimeOf: ScopeTimeOf? = null,
+            details: List<SyncRow>? = null,
         ): FlowProjection = facts(
             store, control, bucketIds, inScopeTotal,
             scopeTimeOf = scopeTimeOf,
+            details = details,
             view = remaining?.let {
                 engineViewOf(status, ViewFacts(paused = control.paused(), waitReason = control.waitReason(), pending = it.toInt()))
             },
@@ -125,7 +132,7 @@ fun backupUiStateOf(p: FlowProjection, noAlbums: Boolean = false): BackupUiState
 private fun idleUiStateOf(p: FlowProjection, noAlbums: Boolean): BackupUiState = when {
     noAlbums -> BackupUiState.NoAlbums
     !p.countsReadable -> BackupUiState.Idle
-    p.failed > 0 -> BackupUiState.Trouble("flow.failed=${p.failed}")
+    p.failed > 0 -> BackupUiState.Trouble(p.failed)
     flowAllDone(p) -> BackupUiState.AllSafe(ingested = p.done.toInt(), duplicates = 0)
     else -> BackupUiState.Idle
 }
@@ -276,6 +283,7 @@ data class TransferRow(
     val bytesText: String?,
     val pace: TransferPace,
     val quietSeconds: Int,
+    val stage: Int = if (pace == TransferPace.FINISHING) R.string.sync_saving else R.string.sync_sending,
 )
 
 fun transferRowOf(current: CurrentItem?, mark: TransferMark?, nowMs: Long): TransferRow? {
@@ -284,7 +292,9 @@ fun transferRowOf(current: CurrentItem?, mark: TransferMark?, nowMs: Long): Tran
         ?.let { ((nowMs - it.atMs).coerceAtLeast(0) / 1000).toInt() } ?: 0
     return TransferRow(
         fileName = middleEllipsize(item.fileName),
-        bytesText = bytesProgressText(item.bytesSent, item.totalBytes),
+        stage = item.stageRes(),
+        bytesText = bytesProgressText(item.bytesSent, item.totalBytes)
+            ?: item.bytesSent.takeIf { it > 0 }?.let { "$it B" },
         pace = transferPaceOf(item, mark, nowMs),
         quietSeconds = quiet,
     )
@@ -335,6 +345,7 @@ fun middleEllipsize(name: String, maxUnits: Int = TRANSFER_FILE_NAME_MAX_UNITS):
 /** 十进制 SI 单位格式化进度（1 MB = 1000×1000，与 Android API 26+ Formatter 一致）。 */
 fun bytesProgressText(bytesSent: Long, totalBytes: Long): String? {
     if (totalBytes <= 0) return null
+    if (totalBytes < 1000) return "${bytesSent.coerceIn(0, totalBytes)} / $totalBytes B"
     val (divisor, unit) = when {
         totalBytes >= 1_000_000_000L -> 1e9 to "GB"
         totalBytes >= 1_000_000L -> 1e6 to "MB"

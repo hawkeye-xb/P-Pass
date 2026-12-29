@@ -53,6 +53,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var decisionBusy = false
     @Published var tab: Tab = .photos
     @Published private(set) var facts = FlowFacts()
+    @Published private(set) var syncPairingId: String?
     @Published private(set) var access: MediaAccess = .full
     @Published private(set) var pickedBatch: PickedBatchSummary?
     @Published private(set) var autoRule = false
@@ -204,6 +205,7 @@ final class AppModel: ObservableObject {
     }
 
     func refresh() {
+        syncPairingId = backend.engine.syncPairingId
         facts = backend.engine.facts()
         pickedBatch = backend.engine.pickedSummary()
         autoRule = backend.engine.autoRule()
@@ -1065,6 +1067,18 @@ extension AppModel {
             model.continuedBackupRequestInFlight = false
             model.refresh()
         }
+    }
+
+    func syncItems() async throws -> [SyncItem] {
+        try await backend.engine.syncItems()
+    }
+
+    private enum SyncRetryError: Error { case staleOrder }
+
+    func retrySyncItem(_ id: SyncItem.ID) async throws {
+        guard requireWriteOrPresentBuyout() else { return }
+        guard try await backend.engine.retrySyncItem(id) else { throw SyncRetryError.staleOrder }
+        refresh()
     }
 
     func retry() {
