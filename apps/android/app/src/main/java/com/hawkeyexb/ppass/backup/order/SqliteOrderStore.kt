@@ -141,7 +141,7 @@ class SqliteOrderStore private constructor(
                     3 -> db.execSQL("ALTER TABLE orders ADD COLUMN location_redacted INTEGER NOT NULL DEFAULT 1")
                     4 -> migrateV4ToV5(db)
                     5 -> V5_TO_V6.forEach(db::execSQL)
-                    else -> throw SQLiteException("缺少订单库迁移步骤：$version → ${version + 1}")
+                    else -> throw SQLiteException("Missing order database migration: $version → ${version + 1}")
                 }
             }
         }
@@ -174,7 +174,7 @@ class SqliteOrderStore private constructor(
                        pairing_epoch, created_at_ms, updated_at_ms, source_missing, location_redacted FROM orders""",
             )
             if (DatabaseUtils.queryNumEntries(db, "orders_v5") != DatabaseUtils.queryNumEntries(db, "orders")) {
-                throw SQLiteException("订单迁移前后行数不一致")
+                throw SQLiteException("Order row count changed during migration")
             }
             db.execSQL("DROP TABLE orders")
             db.execSQL("ALTER TABLE orders_v5 RENAME TO orders")
