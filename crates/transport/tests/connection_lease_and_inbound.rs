@@ -411,14 +411,14 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
         .expect("bind no_blobs_peer");
     no_blobs_peer.add_peer(desktop.local_addr());
     // 无 blobs_handler 时服务端在握手完成即主动关闭；Windows 上 close 可能先于 open_bi 返回到达，
-    // connect() 本身就直接返回 Err(PeerClosed)。两种时序都算「被服务端关闭」#2499。
+    // connect() 本身就直接返回 Err(PeerClosed)。流级 FIN（Ok(None)）或连接级 Err 都算「被服务端关闭」#2499。
     let closed = match no_blobs_peer.connect(desktop_id, ALPN_BLOBS).await {
         Ok(mut blobs_bi) => {
             let _ = blobs_bi.send_frame(&frame(b"probe")).await;
-            tokio::time::timeout(Duration::from_secs(5), blobs_bi.recv_frame())
+            let res = tokio::time::timeout(Duration::from_secs(5), blobs_bi.recv_frame())
                 .await
-                .expect("no blobs_handler must actively close connection")
-                .is_err()
+                .expect("no blobs_handler must actively close connection");
+            matches!(res, Ok(None) | Err(_))
         }
         Err(_) => true,
     };
@@ -463,8 +463,10 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
     let res = tokio::time::timeout(Duration::from_secs(5), cancelled_bi.recv_frame())
         .await
         .expect("cancelled handler must actively close inbound connection");
+    // abort 释放 BiStream 与 Incoming 时，流级 FIN（Ok(None)）可能先于 CONNECTION_CLOSE（Err）到达；
+    // 两者均代表对端已关闭，不能收到有效帧，且下方仍要求 inbound_tracked_count 归零（#2499）。
     assert!(
-        res.is_err(),
+        matches!(res, Ok(None) | Err(_)),
         "expected close after task cancel, got {res:?}"
     );
     wait_for_condition("cancelled_peer removed from inbound", || {
@@ -512,8 +514,9 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
     let res = tokio::time::timeout(Duration::from_secs(5), handoff_client.recv_frame())
         .await
         .expect("dropping final BiStream owner closes inbound connection");
+    // 同 (b)：BiStream 析构时流级 FIN（Ok(None)）可能先于 CONNECTION_CLOSE（Err）到达（#2499）。
     assert!(
-        res.is_err(),
+        matches!(res, Ok(None) | Err(_)),
         "expected close after final BiStream drop, got {res:?}"
     );
     wait_for_condition("handoff_peer removed from inbound", || {
@@ -569,14 +572,15 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
         .await
         .expect("bind orphan_peer");
     orphan_peer.add_peer(closed_listener_tp.local_addr());
-    // 监听通道已 drop 时服务端在握手完成即主动关闭；同 (a)，connect() 自身也可能直接 Err。
+    // 监听通道已 drop 时服务端在握手完成即主动关闭；同 (a)，connect() 自身也可能直接 Err，
+    // 已建连时流级 FIN（Ok(None)）与连接级 Err 均视为已关闭（#2499）。
     let closed = match orphan_peer.connect(closed_id, ALPN_CTRL).await {
         Ok(mut orphan_bi) => {
             let _ = orphan_bi.send_frame(&frame(b"hi")).await;
-            tokio::time::timeout(Duration::from_secs(5), orphan_bi.recv_frame())
+            let res = tokio::time::timeout(Duration::from_secs(5), orphan_bi.recv_frame())
                 .await
-                .expect("dropped listener channel must actively close connection")
-                .is_err()
+                .expect("dropped listener channel must actively close connection");
+            matches!(res, Ok(None) | Err(_))
         }
         Err(_) => true,
     };
