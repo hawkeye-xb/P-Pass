@@ -502,6 +502,7 @@ final class LiveBackend: @unchecked Sendable {
                 sourceAlbumResolver.resolve(source: nil, bucketId: order.bucketId)
             },
             isEngineBusy: { leaseCoordinator.isPrimaryPreempting },
+            onOrdersChanged: { await model.triggerEngineRefresh() },
             logger: logger
         )
         leaseCoordinator.setOnPrimaryPreempt {
@@ -2055,7 +2056,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
                 backend.continuedCycleTracker.markExplicit(cycleGeneration: generation)
                 await backend.requestContinuedBackup(origin: .foregroundUserAction, cycleGeneration: generation)
             } else if let clip = id.companionId, !backend.control.paused() {
-                _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive, retryOnly: clip)
+                _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive, retryOnly: clip, expectedPrimaryId: id.orderId)
             }
             return true
         }

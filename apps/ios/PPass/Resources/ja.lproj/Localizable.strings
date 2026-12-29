@@ -247,6 +247,7 @@
 "remove_from_phone_partial_continue" = "残りを削除";
 "a11y_on_device_removable_badge" = "このiPhoneにあり削除可能";
 "photos_filter_menu_a11y" = "写真を絞り込む";
+"sync_preparing_label" = "読み込み準備中";
 "sync_preparing" = "読み込み準備中 · %1$@";
 "sync_sending" = "送信中";
 "sync_saving" = "パソコンに保存中";

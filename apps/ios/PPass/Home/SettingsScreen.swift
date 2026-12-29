@@ -660,17 +660,16 @@ struct PhotoPickerSheet: UIViewControllerRepresentable {
 
 private struct SyncDetailsScreen: View {
     @EnvironmentObject private var app: AppModel
-    @State private var items: [SyncItem]?
+    @State private var load = SyncDetailsLoad()
     @State private var retrying: SyncItem.ID?
-    @State private var failed = false
     @State private var revision = 0
 
     var body: some View {
         List {
             Section {
-                if failed {
+                if load.failed {
                     Button(L.s("error_generic")) { revision += 1 }
-                } else if let items {
+                } else if let items = load.items {
                     if items.isEmpty { Text(L.s("sync_empty")) }
                     ForEach(items.map { SyncRow($0, view: app.facts.view) }) { row in
                         HStack {
@@ -687,7 +686,7 @@ private struct SyncDetailsScreen: View {
                                         do {
                                             try await app.retrySyncItem(row.id)
                                             revision += 1
-                                        } catch { failed = true }
+                                        } catch { load.receive(nil) }
                                     }
                                 }
                                 .buttonStyle(.borderless).disabled(retrying != nil)
@@ -700,16 +699,15 @@ private struct SyncDetailsScreen: View {
         .navigationTitle(L.s("sync_details"))
         .navigationBarTitleDisplayMode(.inline)
         .task(id: revision) {
-            failed = false
+            let generation = load.begin()
             do {
                 let snapshot = try await app.syncItems()
-                if !Task.isCancelled { items = snapshot }
-            } catch { if !Task.isCancelled { failed = true } }
+                if !Task.isCancelled { load.finish(snapshot, generation: generation) }
+            } catch {
+                if !Task.isCancelled { load.finish(nil, generation: generation) }
+            }
         }
-        .onChange(of: app.facts.syncSnapshot) { snapshot in
-            items = snapshot
-            failed = snapshot == nil
-        }
+        .onChange(of: app.facts.syncSnapshot) { load.receive($0) }
         .refreshable { revision += 1 }
     }
 }

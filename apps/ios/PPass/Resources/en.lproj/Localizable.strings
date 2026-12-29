@@ -247,6 +247,7 @@
 "remove_from_phone_partial_continue" = "Remove the rest";
 "a11y_on_device_removable_badge" = "On this phone and removable";
 "photos_filter_menu_a11y" = "Filter photos";
+"sync_preparing_label" = "Preparing to import";
 "sync_preparing" = "Preparing to import · %1$@";
 "sync_sending" = "Sending";
 "sync_saving" = "Saving on computer";

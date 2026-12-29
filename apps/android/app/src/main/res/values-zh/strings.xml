@@ -357,6 +357,7 @@
     <string name="remove_from_phone_partial_continue">仅从手机移除其余照片</string>
     <string name="a11y_on_device_removable_badge">仍在手机且可移除</string>
     <string name="photos_filter_menu_a11y">筛选照片来源</string>
+    <string name="sync_preparing_label">准备导入</string>
     <string name="sync_preparing">准备导入 · %1$s</string>
     <string name="sync_sending">发送中</string>
     <string name="sync_saving">电脑保存中</string>

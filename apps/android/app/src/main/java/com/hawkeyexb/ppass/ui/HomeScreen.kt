@@ -534,19 +534,24 @@ internal fun HomeScreen(
         }
 
         var detailsOpen by remember(syncPairingId, connection.needsRepair) { mutableStateOf(false) }
-        if (syncFailed > 0 && !connection.needsRepair) {
+        val hasFailures = syncFailed > 0
+        if (!connection.needsRepair && (hasFailures || !syncRows.isNullOrEmpty())) {
             Spacer(Modifier.height(12.dp))
             Surface(
                 onClick = {
                     onOpenSyncDetails()
                     detailsOpen = true
                 },
-                color = PPColor.ActBg,
+                color = if (hasFailures) PPColor.ActBg else PPColor.Linen,
                 shape = RoundedCornerShape(PPSize.RadiusCard),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(stringResource(R.string.sync_failed_count, syncFailed), Modifier.padding(18.dp),
-                    style = MaterialTheme.typography.titleMedium, color = PPColor.Act)
+                Text(
+                    if (hasFailures) stringResource(R.string.sync_failed_count, syncFailed) else stringResource(R.string.sync_details),
+                    Modifier.padding(18.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (hasFailures) PPColor.Act else PPColor.Ink,
+                )
             }
         }
         if (detailsOpen && !connection.needsRepair) {
@@ -1362,7 +1367,7 @@ private fun SyncDetailsDialog(
                             val status = row.status(current)
                             androidx.compose.material3.ListItem(
                                 headlineContent = { Text(name) },
-                                supportingContent = { Text("$size · ${stringResource(status, name)}") },
+                                supportingContent = { Text("$size · ${stringResource(status)}") },
                                 trailingContent = if (row.canRetry && row.key.id != current?.orderId) {
                                     { TextButton(enabled = !busy, onClick = { retry(row.key) }) { Text(stringResource(R.string.sync_retry)) } }
                                 } else null,

@@ -3156,6 +3156,112 @@ final class LivePhotoAndVideoTests: XCTestCase {
     }
 
     /// PRRT_kwDOTiNAK86_J-Dq：旧取消批次在 MOV 提取结束后退回时，绝不把新批次已重新认领并正在 .uploading 的订单抹回 .pending。
+    func test2508CompanionReadErrorAndIndependentRefresh() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir)
+        defer { store.close() }
+        let model = LiveEngineModel()
+        let history = LockedArray<[CompanionOrder]>()
+        await model.setRefresh {
+            do { history.append(try store.companionOrders(inStates: Set(CompanionOrderState.allCases))) }
+            catch { XCTFail("\(error)") }
+        }
+        let coordinator = makeSyncCoordinator(store: store, uploader: SyncClipUploader(), model: model)
+        let bad = try syncClip("unreadable", store: store)
+        let good = try syncClip("ok", store: store)
+        _ = await coordinator.runIfAllowed(isForeground: true)
+        let reopened = try SQLiteOrderStore(directory: tmpDir)
+        defer { reopened.close() }
+        XCTAssertEqual(try reopened.companionOrder(bad.id)?.lastError, .read)
+        XCTAssertEqual(try reopened.companionOrder(good.id)?.state, .confirmed)
+        let snapshots = history.values
+        for (clip, terminal) in [(bad, CompanionOrderState.failed), (good, .confirmed)] {
+            let rows = snapshots.compactMap { $0.first { $0.id == clip.id } }
+            XCTAssertTrue(rows.contains { $0.state == .uploading })
+            XCTAssertEqual(rows.last?.state, terminal)
+        }
+    }
+
+    func test2508CompanionRetryWaitsForBatchAndRevalidatesIdentity() async throws {
+        for mode in ["normal", "callerCancel", "userStop", "replaced", "duplicate"] {
+            let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent(mode))
+            defer { store.close() }
+            let uploader = SyncClipUploader()
+            let coordinator = makeSyncCoordinator(store: store, uploader: uploader, model: LiveEngineModel())
+            _ = try syncClip("blocking", store: store)
+            let running = Task { await coordinator.runIfAllowed(isForeground: true) }
+            try await awaitBoundedEvent(stream: uploader.started.stream, message: "未进入首批", onTimeout: { uploader.release.continuation.finish() })
+            let retry = try syncClip("retry", store: store)
+            let other = try syncClip("other", store: store)
+            let primaryId = try XCTUnwrap(store.currentForMedia(retry.mediaId)?.id)
+            uploader.arm.set(true)
+            let queued = Task { await coordinator.runIfAllowed(isForeground: true, retryOnly: retry.id, expectedPrimaryId: primaryId) }
+            try await awaitBoundedEvent(stream: uploader.joined.stream, message: "单条意图未到达", onTimeout: { uploader.release.continuation.finish() })
+            switch mode {
+            case "callerCancel": queued.cancel()
+            case "userStop": await coordinator.cancelForUserStop()
+            case "replaced":
+                try store.insert(NewOrder(mediaId: retry.mediaId, sourceVersion: "v2", bucketId: "cam", contentHash: retry.primaryHash,
+                                          state: .confirmed, pairingId: retry.pairingId))
+            case "duplicate":
+                let duplicate = Task { await coordinator.runIfAllowed(isForeground: true, retryOnly: retry.id, expectedPrimaryId: primaryId) }
+                try await awaitBoundedEvent(stream: uploader.joined.stream, message: "重复意图未到达", onTimeout: { uploader.release.continuation.finish() })
+                uploader.release.continuation.finish()
+                _ = await duplicate.value
+            default: break
+            }
+            uploader.release.continuation.finish()
+            _ = await running.value
+            _ = await queued.value
+            let expected = mode == "normal" || mode == "duplicate"
+            XCTAssertEqual(uploader.uploads.values, expected ? ["blocking", "retry"] : ["blocking"], mode)
+            XCTAssertEqual(try store.companionOrder(retry.id)?.state, expected ? .confirmed : .pending, mode)
+            XCTAssertEqual(try store.companionOrder(other.id)?.state, .pending, mode)
+        }
+    }
+
+    private func syncClip(_ name: String, store: SQLiteOrderStore) throws -> CompanionOrder {
+        try store.insert(NewOrder(mediaId: name, sourceVersion: "v1", bucketId: "cam", contentHash: name,
+                                  state: .confirmed, pairingId: "pair"))
+        return try store.upsertCompanionOrder(NewCompanionOrder(mediaId: name, primaryHash: name, pairingId: "pair"))
+    }
+
+    private final class SyncClipUploader: CompanionClipUploading, @unchecked Sendable {
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let joined = AsyncStream<Void>.makeStream()
+        let arm = LockedBool(false)
+        let uploads = LockedArray<String>()
+        func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+            uploads.append(order.mediaId)
+            if order.mediaId == "blocking" {
+                started.continuation.yield()
+                for await _ in release.stream { break }
+            }
+            return Task.isCancelled ? .networkUnavailable : .uploaded
+        }
+    }
+
+    private func makeSyncCoordinator(store: SQLiteOrderStore, uploader: SyncClipUploader, model: LiveEngineModel) -> LivePhotoBackfillCoordinator {
+        final class Source: OriginalResourceSource, @unchecked Sendable {
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                if assetId == "unreadable" { throw OriginalFetchFailure.unavailable(reason: "private details") }
+                return .resource(OriginalResourceInfo(assetId: assetId, originalFilename: "test.MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie", resourceType: .pairedVideo))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void,
+                            chunk: @escaping (Data) throws -> Void) async throws { try chunk(Data("ftypqt  mov".utf8)) }
+        }
+        return LivePhotoBackfillCoordinator(store: store,
+            fetcher: OriginalFetcher(source: Source(), tempRoot: tmpDir.appendingPathComponent("sync-tmp")),
+            hasher: FfiHasher(), uploader: uploader, conditions: { fg in
+                if uploader.arm.value { uploader.joined.continuation.yield() }
+                return LivePhotoBackfillConditions(paired: true, pausedByUser: false, autoRuleEnabled: true,
+                    backgroundBackupEnabled: true, isForeground: fg, wifiOnly: true, onUnmetered: true,
+                    batteryLow: false, hasPhotoAccess: true)
+            }, currentPairingId: { "pair" }, onOrdersChanged: { await model.triggerEngineRefresh() }, logger: NoopLogger())
+    }
+
     func test_backfill_cancelled_batch_exit_barrier_never_reverts_new_batch_uploading_order() async throws {
         final class ControlledMovSource: OriginalResourceSource, @unchecked Sendable {
             private let lock = NSLock()

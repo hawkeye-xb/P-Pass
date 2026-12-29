@@ -83,7 +83,7 @@ public protocol OrderStore: AnyObject, Sendable, OrderCountReading {
     func pendingCompanionOrders(origin: CompanionOrderOrigin, limit: Int) throws -> [CompanionOrder]
     /// 比较并转换：只有当前状态在 [expected] 里时才改成 [to]。切到 `confirmed` 时必须已有或同时传入非空 `companionHash`。
     @discardableResult
-    func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, countAttempt: Bool, companionHash: String?) throws -> Bool
+    func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, countAttempt: Bool, companionHash: String?, failure: SyncFailure?) throws -> Bool
     /// 把失败次数未达上限的 `failed` 伴随记录改回 `pending`（失败次数保留）。
     @discardableResult
     func retryFailedCompanionOrders(maxAttempts: Int) throws -> Int
@@ -116,6 +116,13 @@ extension OrderStore {
 
     public func pendingCompanionOrders(origin: CompanionOrderOrigin) throws -> [CompanionOrder] {
         try pendingCompanionOrders(origin: origin, limit: Int.max)
+    }
+
+    @discardableResult
+    public func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState,
+                                         countAttempt: Bool, companionHash: String?) throws -> Bool {
+        try transitionCompanionOrder(id, expected: expected, to: to, countAttempt: countAttempt,
+                                     companionHash: companionHash, failure: nil)
     }
 
     @discardableResult
@@ -930,7 +937,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         expected: Set<CompanionOrderState>,
         to: CompanionOrderState,
         countAttempt: Bool,
-        companionHash: String?
+        companionHash: String?,
+        failure: SyncFailure?
     ) throws -> Bool {
         guard !expected.isEmpty else { return false }
         if let companionHash, companionHash.isBlank {
@@ -950,7 +958,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             }
             let now = clock()
             var args: [SQLiteValue] = [.text(to.rawValue), .int(now),
-                .optText(to == .failed ? SyncFailure.unknown.rawValue : nil),
+                .optText(to == .failed ? (failure ?? .unknown).rawValue : nil),
                 to == .confirmed && current.state == .uploading ? .int(now) : .null]
             var sql = "UPDATE companion_orders SET state = ?, updated_at_ms = ?, last_error = ?, confirmed_at = ?"
             if countAttempt { sql += ", attempts = attempts + 1" }

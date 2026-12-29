@@ -764,8 +764,13 @@ public actor FlowEngine {
     }
 
     public func syncItems(refreshMedia: Bool = true) async throws -> [SyncItem] {
-        guard let pair = pairingId() else { syncCache = nil; return [] }
         try Task.checkCancellation()
+        // 自动规则关闭时执行轮只处理手选，自动订单及其伴随视频均不应暴露可重试入口。
+        guard autoRuleEnabled(), let pair = pairingId() else {
+            syncRevision &+= 1
+            syncCache = nil
+            return []
+        }
         var ledger = OpenLedger(pair: pair)
         for order in try store.currentInStates(OrderState.open) where order.pairingId == pair && inScope(order.bucketId) {
             ledger.entries.append(.init(order: order, clip: nil))
@@ -783,7 +788,7 @@ public actor FlowEngine {
         for entry in ledger.entries {
             if let item = try await syncItem(entry.order, clip: entry.clip) { items.append(item) }
         }
-        guard pairingId() == pair else { return [] }
+        guard autoRuleEnabled(), pairingId() == pair else { return [] }
         if revision == syncRevision { syncCache = (ledger, items) }
         return items
     }
@@ -822,13 +827,13 @@ public actor FlowEngine {
 
     public func retrySyncItem(_ id: SyncItem.ID) async throws -> (accepted: Bool, generation: UInt64?) {
         try Task.checkCancellation()
-        guard pairingId() == id.pairingId, let order = try store.get(id.orderId), order.pairingId == id.pairingId,
+        guard autoRuleEnabled(), pairingId() == id.pairingId, let order = try store.get(id.orderId), order.pairingId == id.pairingId,
               inScope(order.bucketId) else { return (false, nil) }
         let details = try await media.lookup(order.mediaId)
         try Task.checkCancellation()
         guard let details, inScope(order.bucketId), inScope(details.snapshot.bucketId),
               MediaOrder.same(details.snapshot.sourceVersion, id.version),
-              writeAllowed(), pairingId() == id.pairingId,
+              writeAllowed(), autoRuleEnabled(), pairingId() == id.pairingId,
               try store.retrySyncItem(id, audit: audit(AuditKinds.roundControlled, ["action": "retry"])) else {
             return (false, nil)
         }

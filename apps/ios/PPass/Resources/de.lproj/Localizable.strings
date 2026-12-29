@@ -247,6 +247,7 @@
 "remove_from_phone_partial_continue" = "Restliche entfernen";
 "a11y_on_device_removable_badge" = "Auf diesem iPhone und entfernbar";
 "photos_filter_menu_a11y" = "Fotos filtern";
+"sync_preparing_label" = "Import wird vorbereitet";
 "sync_preparing" = "Import wird vorbereitet · %1$@";
 "sync_sending" = "Wird gesendet";
 "sync_saving" = "Wird auf dem Computer gespeichert";

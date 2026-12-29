@@ -5,6 +5,83 @@ import XCTest
 
 final class FlowEngineTests: XCTestCase {
 
+    func test2508DisabledRuleHidesAutomaticItemsAndRejectsStaleRetry() async throws {
+        let rig = try Rig()
+        let photo = rig.photo(1, generation: 1)
+        let still = try rig.order(photo, .transferring)
+        try rig.store.transition(still.id, expected: [.transferring], to: .failed, countAttempt: true, contentHash: nil,
+            advance: nil, scanTo: nil, audit: AuditRecord(eventId: "read", kind: AuditKinds.itemAttention,
+                roundId: nil, occurredAtMs: 1, payload: ["reason": "import"]))
+        let live = rig.photo(2, generation: 2)
+        try rig.order(live, .confirmed)
+        let clip = try rig.store.upsertCompanionOrder(NewCompanionOrder(mediaId: live.mediaId, primaryHash: live.hash,
+            state: .uploading, pairingId: "e1"))
+        try rig.store.transitionCompanionOrder(clip.id, expected: [.uploading], to: .failed)
+        try rig.advanceG(2)
+        await rig.start()
+        let visible = try await rig.engine.syncItems()
+        XCTAssertEqual(visible.count, 2)
+        let beforeStill = try rig.store.get(still.id)
+        let beforeClip = try rig.store.companionOrder(clip.id)
+        rig.autoRule.set(false)
+        rig.media.lookups.set([])
+        let hidden = try await rig.engine.syncItems(refreshMedia: false)
+        XCTAssertTrue(hidden.isEmpty)
+        for item in visible {
+            let result = try await rig.engine.retrySyncItem(item.id)
+            XCTAssertFalse(result.accepted)
+            XCTAssertNil(result.generation)
+        }
+        await rig.engine.awaitIdle()
+        XCTAssertTrue(rig.media.lookups.get().isEmpty)
+        XCTAssertEqual(try rig.store.get(still.id), beforeStill)
+        XCTAssertEqual(try rig.store.companionOrder(clip.id), beforeClip)
+        XCTAssertTrue(rig.delivery.deliveredIds.isEmpty)
+        rig.autoRule.set(true)
+        let restored = try await rig.engine.syncItems(refreshMedia: false)
+        XCTAssertEqual(restored, visible)
+    }
+
+    func test2508DisabledDuringMetadataReadRejectsRetryBeforeCommit() async throws {
+        let rig = try Rig()
+        let photo = rig.photo(1, generation: 1)
+        let order = try rig.order(photo, .failed)
+        let items = try await rig.engine.syncItems()
+        var moved = photo
+        moved.bucket = "new"
+        rig.media.put(moved)
+        rig.media.scopeRule.set { [rule = rig.autoRule] bucket in
+            if bucket == "new" { rule.set(false) }
+            return true
+        }
+        let result = try await rig.engine.retrySyncItem(XCTUnwrap(items.first?.id))
+        XCTAssertFalse(result.accepted)
+        XCTAssertEqual(try rig.store.get(order.id), order)
+        rig.autoRule.set(true)
+        let raced = try await rig.engine.syncItems()
+        XCTAssertTrue(raced.isEmpty)
+    }
+
+    func test2508MismatchedReceiptIsSaveFailureWithoutConfirmation() async throws {
+        let rig = try Rig()
+        rig.photo(1, generation: 1)
+        rig.delivery.script.set([{ request in
+            .confirmed(CompletionReceipt(queueSequence: request.orderId + 1, receiptId: "wrong", pairingId: request.pairingId,
+                                         contentHash: request.contentHash, leaseToken: request.leaseToken))
+        }])
+        await rig.start()
+        await rig.trigger(.mediaChange)
+        let row = try XCTUnwrap(rig.current(1))
+        XCTAssertEqual(row.state, .failed)
+        XCTAssertNil(row.confirmedAt)
+        XCTAssertEqual(row.lastError, .save)
+        guard case let .itemFailure(reason, _) = classifyDeliveryFailure(ReceiptMismatch(field: "content_hash")) else {
+            return XCTFail("invalid receipt was not an item failure")
+        }
+        XCTAssertEqual(SyncFailure.classify(reason), .save)
+        XCTAssertEqual(SyncFailure.classify("invalid:DecodingError"), .unknown)
+    }
+
     func test2508ReceiptSurvivesReopen() async throws {
         let rig = try Rig()
         let photo = rig.photo(1, generation: 1)
@@ -166,7 +243,10 @@ final class FlowEngineTests: XCTestCase {
         rig.media.scope = []
         let hidden = try await rig.engine.withSyncCounts(base, refreshMedia: true)
         XCTAssertEqual(hidden.byState[.failed], 0)
-        rig.media.scope = nil
+        rig.media.scope = [photo.bucket]
+        let restored = try await rig.engine.withSyncCounts(base, refreshMedia: true)
+        XCTAssertEqual(restored.byState[.failed], 1)
+        XCTAssertEqual(restored.syncSnapshot?.count, 1)
         photo.modified += 1
         rig.media.put(photo)
         let edited = try await rig.engine.withSyncCounts(base, refreshMedia: true)

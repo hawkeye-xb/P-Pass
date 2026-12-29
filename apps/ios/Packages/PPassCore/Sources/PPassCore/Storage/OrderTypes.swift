@@ -49,9 +49,10 @@ public enum SyncFailure: String, Sendable {
     case read, save, connection, unknown
 
     static func classify(_ reason: String?) -> Self {
+        if reason == "invalid:ReceiptMismatch" { return .save }
         switch reason?.split(separator: ":").first {
         case "import", "provider": return .read
-        case "rejected", "pushed": return .save
+        case "rejected", "pushed", "receipt_mismatch": return .save
         case "network", "connection": return .connection
         default: return .unknown
         }

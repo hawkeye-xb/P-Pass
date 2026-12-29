@@ -21,13 +21,13 @@ data class SyncRow(
 ) {
     fun status(current: CurrentItem?): Int = when {
         sourceUnavailable -> R.string.state_waiting_source_unavailable
-        current?.orderId == key.id -> current.stageRes()
+        current?.orderId == key.id -> current.stageRes(preparingLabel = R.string.sync_preparing_label)
         else -> failure ?: R.string.sync_waiting
     }
 }
 
-internal fun CurrentItem.stageRes() = when {
-    preparing -> R.string.sync_preparing
+internal fun CurrentItem.stageRes(preparingLabel: Int = R.string.sync_preparing) = when {
+    preparing -> preparingLabel
     transferPaceOf(this, null, 0) == TransferPace.FINISHING -> R.string.sync_saving
     else -> R.string.sync_sending
 }

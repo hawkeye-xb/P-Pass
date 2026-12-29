@@ -366,6 +366,7 @@
     <string name="remove_from_phone_partial_continue">Remove the rest</string>
     <string name="a11y_on_device_removable_badge">On this phone and removable</string>
     <string name="photos_filter_menu_a11y">Filter photos</string>
+    <string name="sync_preparing_label">Preparing to import</string>
     <string name="sync_preparing">Preparing to import · %1$s</string>
     <string name="sync_sending">Sending</string>
     <string name="sync_saving">Saving on computer</string>

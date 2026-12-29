@@ -86,18 +86,26 @@ final class HeroCardTests: XCTestCase {
         defer { L.reset() }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
         let host = UIHostingController(rootView: SettingsScreen().environmentObject(app))
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
         func find(_ text: String) throws -> NSObject {
-            let deadline = Date().addingTimeInterval(3)
+            // SwiftUI 列表在首帧和导航后异步生成无障碍节点。按实际文本等待，
+            // 让主循环持续提交布局，不把一次 run(mode:before:) 当作首帧完成信号。
+            let deadline = Date().addingTimeInterval(5)
             repeat {
+                window.layoutIfNeeded()
                 host.view.layoutIfNeeded()
-                if let result = elements(host.view).first(where: { $0.accessibilityLabel?.contains(text) == true }) { return result }
-                _ = RunLoop.main.run(mode: .default, before: deadline)
+                firstCollectionView(in: host.view)?.layoutIfNeeded()
+                CATransaction.flush()
+                if let result = elements(window).first(where: { $0.accessibilityLabel?.contains(text) == true }) { return result }
+                RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(1.0 / 60)))
             } while Date() < deadline
-            return try XCTUnwrap(nil, "缺少 \(text): \(elements(host.view).compactMap(\.accessibilityLabel))")
+            return try XCTUnwrap(nil, "缺少 \(text): \(elements(window).compactMap(\.accessibilityLabel))")
         }
         let idle = engine.stubFacts
         var v = EngineSnapshot(state: .running, pending: 1)

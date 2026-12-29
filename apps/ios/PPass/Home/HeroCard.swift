@@ -200,8 +200,8 @@ struct HeroCard: View {
     @ViewBuilder private func transferSlots(_ state: BackupUiState) -> some View {
         let v = app.facts.view
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let quiet = quietSeconds(now: ctx.date)
-            let slow = quiet >= TransferText.slowAfterSeconds
+            let slowSeconds = TransferText.slowSeconds(v, mark: app.transferMark, now: ctx.date)
+            let slow = slowSeconds != nil
             VStack(alignment: .leading, spacing: 0) {
                 if case .fetchingFromICloud(let done, let total, let file, let fraction) = state {
                     Text(file).font(PPFont.sans(13.5, .medium)).foregroundStyle(PPColor.ink60)
@@ -220,8 +220,8 @@ struct HeroCard: View {
                         .reportHeroFrame("hero_progress_line1")
                         .accessibilityIdentifier("hero_progress_line1")
                     let bytes = TransferText.bytes(v.currentBytesSent, v.currentTotalBytes)
-                    Text(slow ? L.f("state_sending_slow", quiet)
-                         : bytes.map { L.f("state_sending_detail", $0, done, total) } ?? L.f("state_sending", done, total))
+                    Text(slowSeconds.map { L.f("state_sending_slow", $0) }
+                         ?? bytes.map { L.f("state_sending_detail", $0, done, total) } ?? L.f("state_sending", done, total))
                         .font(PPFont.sans(13)).foregroundStyle(slow ? PPColor.waiting : PPColor.ink60).lineLimit(1)
                         .reportHeroFrame("hero_progress_line2")
                         .accessibilityIdentifier("hero_progress_line2")
@@ -252,13 +252,6 @@ struct HeroCard: View {
                 }
             }
         }
-    }
-
-    private func quietSeconds(now: Date) -> Int {
-        guard let m = app.transferMark, m.orderId == app.facts.view?.currentOrderId,
-              m.bytes == app.facts.view?.currentBytesSent else { return 0 }
-        if let v = app.facts.view, TransferText.isFinishing(sent: v.currentBytesSent, total: v.currentTotalBytes) { return 0 }
-        return max(Int(now.timeIntervalSince(m.at)), 0)
     }
 
     private func statusText(_ s: BackupUiState) -> String? {

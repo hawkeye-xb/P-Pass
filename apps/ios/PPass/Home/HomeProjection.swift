@@ -329,6 +329,29 @@ enum HomeProjection {
     }
 }
 
+struct SyncDetailsLoad {
+    private(set) var items: [SyncItem]?
+    var failed = false
+    private var generation = 0
+
+    mutating func begin() -> Int {
+        failed = false
+        generation += 1
+        return generation
+    }
+
+    mutating func receive(_ snapshot: [SyncItem]?) {
+        generation += 1
+        items = snapshot
+        failed = snapshot == nil
+    }
+
+    mutating func finish(_ snapshot: [SyncItem]?, generation: Int) {
+        guard generation == self.generation else { return }
+        receive(snapshot)
+    }
+}
+
 struct SyncRow: Identifiable, Equatable {
     let id: SyncItem.ID
     let name: String
@@ -347,7 +370,8 @@ struct SyncRow: Identifiable, Equatable {
         if item.sourceUnavailable { status = L.s("state_waiting_source_unavailable") }
         else if canRetry { status = Self.reason(item.lastError) }
         else if item.uploadingCompanion { status = L.s("sync_sending") }
-        else if (sending || preparing), let view { status = TransferText.stage(view) }
+        else if preparing { status = L.s("sync_preparing_label") }
+        else if sending, let view { status = TransferText.stage(view) }
         else { status = L.s("sync_waiting") }
     }
 
@@ -387,6 +411,16 @@ enum TransferText {
     }
 
     static let slowAfterSeconds = 15
+
+    /// 以同一帧的进度决定慢速文案和颜色，电脑保存时不计传输静默。
+    static func slowSeconds(_ view: EngineSnapshot?, mark: (orderId: Int64, bytes: Int64, at: Date)?, now: Date) -> Int? {
+        guard let view, let mark, mark.orderId == view.currentOrderId,
+              mark.bytes == view.currentBytesSent,
+              !isFinishing(sent: view.currentBytesSent, total: view.currentTotalBytes) else { return nil }
+        let seconds = Int(now.timeIntervalSince(mark.at))
+        return seconds >= slowAfterSeconds ? seconds : nil
+    }
+
 
     static func isFinishing(sent: Int64, total: Int64) -> Bool { total > 0 && sent >= total }
 }
