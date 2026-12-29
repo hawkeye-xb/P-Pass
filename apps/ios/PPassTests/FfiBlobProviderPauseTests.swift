@@ -10,6 +10,13 @@ import XCTest
 /// - `TC-CORE-008`：同配对预约防抢槽（进 FFI 前与发布后迟到停止不动 B）、清槽后快照返 `.noLease`；
 /// - `TC-CORE-009`：旧条目已选中尚未进 importer 时跨同电脑重配零打开/零入表/不重领代次/不增失败、全退出路径释放归零且同 hash 隔离。
 final class FfiBlobProviderPauseTests: XCTestCase {
+    func testOnlyMissingFaultMeansDeleted() {
+        XCTAssertEqual(FfiBlobProvider.sourceFailure("missing"), .sourceMissing)
+        XCTAssertEqual(FfiBlobProvider.sourceFailure("changed"), .sourceChanged)
+        XCTAssertEqual(FfiBlobProvider.sourceFailure("unavailable"), .sourceUnavailable)
+        XCTAssertEqual(FfiBlobProvider.sourceFailure("unknown"), .sourceUnavailable)
+    }
+
     private var dir: URL!
     private var client: CtrlClient!
     private var native: NativeProvider!

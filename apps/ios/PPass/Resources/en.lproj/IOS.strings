@@ -348,3 +348,6 @@
 /* #2458: Native language display names kept in IOS.strings so Android resources stay untouched. */
 "language_de" = "Deutsch";
 "language_ja" = "日本語";
+
+/* #2482：iOS 外部素材目录仍在写入。 */
+"state_waiting_for_stability" = "A file is still changing. Try again when it finishes saving.";

@@ -439,12 +439,20 @@ final class DeliveryPortTests: XCTestCase {
         guard case .confirmed = outcome else { return XCTFail("\(outcome)") }
     }
 
-    /// R-05：供数途中原文件被改 / 删 → 源已删（不计失败），不把残缺内容确认为完成；桌面已经回了完整回执的除外。
-    func testASourceFaultWhileServingIsSourceMissing() async throws {
+    /// R-05：删除和变化都中止供数，只有删除落「源已删」；完整回执优先。
+    func testDeletedWhileServingIsMissing() async throws {
+        let h = PortHarness()
+        h.provider.status.set { .aborted(hash: "x", source: .missing) }
+        let outcome = try await within(3, "source missing detection") { try await h.deliver() }
+        XCTAssertEqual(outcome, .sourceMissing)
+        XCTAssertTrue(h.provider.events.get().contains("pause:\(h.orderId)"))
+    }
+
+    func testSourceChangedWhileServingIsNotMissing() async throws {
         let h = PortHarness()
         h.provider.status.set { .inProgress(connected: true, idleForMs: 0, bytesSent: 10, byteIdleForMs: 0, source: .changed) }
         let outcome = try await within(3, "source fault detection") { try await h.deliver() }
-        XCTAssertEqual(outcome, .sourceMissing)
+        XCTAssertEqual(outcome, .sourceChanged)
         XCTAssertTrue(h.provider.events.get().contains("pause:\(h.orderId)"))
     }
 
@@ -470,12 +478,12 @@ final class DeliveryPortTests: XCTestCase {
 
     /// 供数失败：源已删 / 已变不是失败；provider 上线超时是路径失败；其它是单张失败（NET-29：不会把离线当成照片坏了）。
     func testProviderFailuresAreClassified() {
-        XCTAssertEqual(classifyProviderFailure(ProviderFailure.sourceChanged), .sourceMissing)
+        XCTAssertEqual(classifyProviderFailure(ProviderFailure.sourceChanged), .sourceChanged)
         XCTAssertEqual(classifyProviderFailure(ProviderFailure.sourceMissing), .sourceMissing)
         XCTAssertEqual(classifyProviderFailure(ProviderFailure.offline("wait_online timed out")), .pathFailure("provider_offline"))
         // NET-29：原生库的诊断文案（不是类型）也认得出「端点没上线」。
         XCTAssertEqual(classifyProviderFailure(NSError(domain: "x", code: 1, userInfo: [NSLocalizedDescriptionKey: "endpoint did not become online in 30s"])), .pathFailure("provider_offline"))
-        XCTAssertEqual(classifyProviderFailure(NSError(domain: "x", code: 2, userInfo: [NSLocalizedDescriptionKey: "blob does not match its declared content hash"])), .sourceMissing)
+        XCTAssertEqual(classifyProviderFailure(NSError(domain: "x", code: 2, userInfo: [NSLocalizedDescriptionKey: "blob does not match its declared content hash"])), .sourceChanged)
         XCTAssertEqual(classifyProviderFailure(NSError(domain: "x", code: 3)), .itemFailure("provider:NSError"))
         XCTAssertEqual(classifyProviderFailure(InconsistentReply(detail: "x")), .itemFailure("provider:InconsistentReply"))
     }
@@ -1030,5 +1038,16 @@ extension FlowReconciliationTests {
         guard case .confirmed = result else { return XCTFail("\(result)") }
         XCTAssertEqual(delays.get(), [1_000, 2_000, 3_000, 5_000, 8_000, 8_000])
         XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+    }
+}
+
+extension DeliveryPortTests {
+    func testUnavailableWhileServingNeverBecomesMissing() async throws {
+        XCTAssertEqual(classifyProviderFailure(ProviderFailure.sourceUnavailable), .sourceUnavailable)
+        let h = PortHarness()
+        h.provider.status.set { .aborted(hash: "x", source: .unavailable) }
+        let outcome = try await within(3, "source permission lost") { try await h.deliver() }
+        XCTAssertEqual(outcome, .sourceUnavailable)
+        XCTAssertTrue(h.provider.events.get().contains("pause:\(h.orderId)"))
     }
 }

@@ -210,3 +210,23 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(rig.importer.released.get().filter { $0 == "blake3:c1" }.count, 1, "同一张只释放一次（引擎各出口互斥）")
     }
 }
+
+extension SourceUnavailableEngineTests {
+    func testUnavailableWhileServingKeepsOrderForRecovery() async throws {
+        let rig = try Rig()
+        let photo = rig.photo(1, generation: 1)
+        rig.delivery.script.set([{ _ in .sourceUnavailable }])
+        await rig.start()
+        await rig.trigger()
+        let view = await rig.engine.view
+        XCTAssertEqual(view.waitReason, .sourceUnavailable)
+        let row = try XCTUnwrap(rig.current(1))
+        XCTAssertEqual(row.state, .transferring)
+        XCTAssertEqual(row.attempts, 0)
+        XCTAssertEqual(rig.importer.released.get(), [photo.hash])
+        XCTAssertTrue(rig.delivery.discarded.get().isEmpty)
+        await rig.trigger(.appForeground)
+        XCTAssertEqual(try rig.current(1)?.id, row.id)
+        XCTAssertEqual(try rig.state(1), .confirmed)
+    }
+}

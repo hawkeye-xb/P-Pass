@@ -23,11 +23,20 @@ public protocol FolderSourceIdentifying: MediaSource {
     var folderSourceId: String { get }
 }
 
+public protocol FolderScanInvalidating: MediaSource {
+    func discardFolderScan()
+}
+
+public extension MediaSource {
+    func invalidateFolderScan() { (self as? FolderScanInvalidating)?.discardFolderScan() }
+}
+
 /// 合成多个 MediaSource：按 mediaId 字节序分页合并；presence 任一不可信即整体 nil；任意 SourceUnavailable 原样上抛。
-public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
+public final class CompositeMediaSource: FolderScanInvalidating, @unchecked Sendable {
     /// PhotoKit 来源（唯一的库身份与游标持有者）。
     private let library: MediaSource
     /// 目录来源（按 mediaId 内 sourceId 路由，受锁保护以支持设置页运行时替换）。
+    private var generation = UUID()
     private var others: [MediaSource]
     private var bySourceId: [String: MediaSource]
     private let setLock = NSLock()
@@ -42,6 +51,8 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
     /// 运行时替换目录来源集合：持锁整体替换，已发起的扫描继续沿用替换前快照。
     public func replaceFolderSources(_ sources: [MediaSource]) {
         setLock.lock(); defer { setLock.unlock() }
+        generation = UUID()
+        for source in others + sources { source.invalidateFolderScan() }
         others = sources
         var map: [String: MediaSource] = [:]
         for source in sources {
@@ -53,28 +64,44 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
     }
 
     /// 当前目录集合快照（替换与读取互斥；快照后再替换不影响这次遍历）。
-    private func folderSnapshot() -> (sources: [MediaSource], byId: [String: MediaSource]) {
+    private func folderSnapshot() -> (sources: [MediaSource], byId: [String: MediaSource], generation: UUID) {
         setLock.lock(); defer { setLock.unlock() }
-        return (others, bySourceId)
+        return (others, bySourceId, generation)
     }
 
     /// 按 mediaId 路由：folder:<sourceId>:<opaque> → 对应 sourceId 的目录来源（没有则 nil，装配与 id 不一致直接暴露）；
     /// 其余 → library。
     private func route(_ mediaId: String) -> MediaSource? {
         if MediaSourceRouting.isFolder(mediaId) {
-            let (_, byId) = folderSnapshot()
+            let byId = folderSnapshot().byId
             return MediaSourceRouting.sourceId(of: mediaId).flatMap { byId[$0] }
         }
         return library
     }
 
-    public func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
-        var merged: [MediaSnapshot] = []
-        // 每个来源各自拉一页，合并后按 mediaId 字节序排序取 prefix（引擎按 id 严格升序推进游标）。
-        for source in [library] + folderSnapshot().sources {
-            merged += try await source.inScope(after: after, limit: limit)
+    public func discardFolderScan() {
+        setLock.withLock {
+            generation = UUID()
+            for source in [library] + others { source.invalidateFolderScan() }
         }
-        return Array(merged.sorted { MediaOrder.precedes($0.mediaId, $1.mediaId) }.prefix(limit))
+    }
+
+    public func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
+        if after == nil { discardFolderScan() }
+        let round = folderSnapshot()
+        do {
+            var merged: [MediaSnapshot] = []
+            for source in [library] + round.sources {
+                try Task.checkCancellation()
+                merged += try await source.inScope(after: after, limit: limit)
+            }
+            try Task.checkCancellation()
+            guard folderSnapshot().generation == round.generation else { throw CancellationError() }
+            return Array(merged.sorted { MediaOrder.precedes($0.mediaId, $1.mediaId) }.prefix(limit))
+        } catch {
+            if folderSnapshot().generation == round.generation { discardFolderScan() }
+            throw error
+        }
     }
 
     /// 合并各来源的增量（目录来源返回空批）。
@@ -107,6 +134,7 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
         // 按 mediaId 里的 sourceId 分组，每组路由到对应来源（与 lookup / import 同一规则，不只 others.first）；
         // 非 folder → library。sourceId 在装配里没有的 folder id（来源已移除或 id 不成形）：本组合不认领，视作缺席——
         // 与 lookup 路由不到返回 nil 同一口径，不会让一个已移除的来源把对账永久卡在「不知道」。
+        let round = folderSnapshot()
         var libraryIds: [String] = []
         var folderBySource: [String: [String]] = [:]
         for id in mediaIds {
@@ -122,10 +150,11 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
             present.formUnion(ids)
         }
         for (sourceId, ids) in folderBySource {
-            guard sourceId != "", let source = folderSnapshot().byId[sourceId] else { continue } // 装配里没有 → 缺席
+            guard sourceId != "", let source = round.byId[sourceId] else { continue } // 装配里没有 → 缺席
             guard let r = try await source.existingIds(ids) else { return nil }
             present.formUnion(r)
         }
+        guard !Task.isCancelled, round.generation == folderSnapshot().generation else { return nil }
         return present
     }
 

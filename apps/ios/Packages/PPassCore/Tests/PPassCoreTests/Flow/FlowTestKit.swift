@@ -430,6 +430,8 @@ final class FakeScheduler: WakeScheduler, @unchecked Sendable {
     let probesCancelled = Locked(0)
     let constraintWakes = Locked<[WaitReason]>([])
     let backlogUpdates = Locked<[Bool]>([])
+    let cooldown = Locked<Int64?>(nil)
+    func setCooldownWake(_ atMs: Int64?) { cooldown.set(atMs) }
 
     func scheduleUnreachableProbes() { unreachableProbes.update { $0 += 1 } }
     func cancelUnreachableProbes() { probesCancelled.update { $0 += 1 } }
@@ -519,6 +521,9 @@ final class Rig: @unchecked Sendable {
     /// 手选队列与前台标志。
     let picked: PickedQueue
     let foreground = Locked(true)
+    let backgroundMs = Locked<Int64>(0)
+    let wakeGate = HoldGate(true)
+    let wakeDelays = Locked<[Int64]>([])
     /// 自动备份规则开关。
     let autoRule = Locked(true)
     /// 引擎请求退避等待的记录与可选可控闸门。
@@ -575,6 +580,11 @@ final class Rig: @unchecked Sendable {
             picked: picked,
             isForeground: { [foreground] in foreground.get() },
             autoRuleEnabled: { [autoRule] in autoRule.get() },
+            backgroundRemainingMs: { [backgroundMs] in backgroundMs.get() },
+            cooldownSleep: { [wakeGate, wakeDelays] ms in
+                wakeDelays.update { $0.append(ms) }
+                try await wakeGate.waitIfHeld()
+            },
             sleep: { [sleeps, sleepHook] ms in
                 try Task.checkCancellation()
                 sleeps.update { $0.append(ms) }

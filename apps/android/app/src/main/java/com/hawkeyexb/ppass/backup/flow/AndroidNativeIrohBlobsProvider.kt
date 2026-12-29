@@ -32,7 +32,7 @@ internal class AndroidNativeIrohBlobsProvider internal constructor(
         }
         val descriptor = source as? ParcelFileDescriptor
             ?: throw IllegalArgumentException("Android provider source must be a ParcelFileDescriptor")
-        return ffi { provider.importMedia(dataPath, descriptor.fd, expectedEpoch.toULong()) }.toNative()
+        return ffi { provider.importMedia(dataPath, descriptor.fd, expectedEpoch.toULong(), referenceOnly = false) }.toNative()
     }
 
     /** 引用原图已删/已变抛 [FileNotFoundException]；代次过期抛 [RevokedEpochException]；预约失效抛 [ServeReservationStaleException]；其余（含 NotImported）抛 [IllegalStateException]。 */
@@ -133,7 +133,10 @@ private inline fun <T> ffi(block: () -> T): T =
 
 /** 将 `SourceFault`/`RevokedEpoch`/`ServeReservationStale`/`Timeout` 精确映射为领域异常；其余（含 `NotImported`）译为 [IllegalStateException]。 */
 internal fun providerFailure(error: FfiException): Exception = when (error) {
-    is FfiException.SourceFault -> FileNotFoundException(error.message).apply { initCause(error) }
+    is FfiException.SourceFault -> when (error.fault) {
+        "missing", "changed" -> FileNotFoundException(error.message).apply { initCause(error) }
+        else -> IllegalStateException(error.message, error)
+    }
     is FfiException.RevokedEpoch -> RevokedEpochException(error.message, error)
     is FfiException.ServeReservationStale -> ServeReservationStaleException(error.message, error)
     is FfiException.Timeout -> ProviderOfflineException(error.message, error)

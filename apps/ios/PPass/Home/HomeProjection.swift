@@ -48,6 +48,8 @@ struct FlowFacts: Equatable {
     var confirmed: Int64 = 0
     var inScopeTotal: Int64?
     var failed: Int64 = 0
+    var waitingForStability: Int64 = 0
+    var troubleTextKey: String { waitingForStability > 0 && failed == waitingForStability ? "state_waiting_for_stability" : "state_trouble" }
     var unfinished: Int64 = 0
     var lastSuccessAt: Int64 = 0
     var lastReachableAt: Int64 = 0
@@ -350,6 +352,7 @@ extension FlowFacts {
         case .success(let c):
             f.countsReadable = true
             f.confirmed = c.confirmed
+            f.waitingForStability = c.waitingForStability
             f.failed = c.byState[.failed] ?? 0
             f.unfinished = (c.byState[.pending] ?? 0) + (c.byState[.transferring] ?? 0) + (c.byState[.failed] ?? 0)
             f.lastSuccessAt = c.lastSuccessAt
@@ -357,6 +360,7 @@ extension FlowFacts {
             f.skippedByUser = c.byState[.skippedByUser] ?? 0
             f.missingSourceAcknowledged = c.missingSourceAcknowledged
         case .failure:
+            f.waitingForStability = 0
             f.countsReadable = false
             f.confirmed = 0; f.failed = 0; f.unfinished = 0; f.lastSuccessAt = 0
             f.missingSourceUnacknowledged = 0; f.skippedByUser = 0; f.missingSourceAcknowledged = 0

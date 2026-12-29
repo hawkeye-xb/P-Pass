@@ -85,12 +85,29 @@ async fn mismatched_epoch_lease_or_hash_never_starts_a_native_fetch() {
     );
     let db = paired_db("epoch-current", provider_transport.node_id()).await;
     let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
-    let provider = provider_transport.local_addr().to_string();
-    let current = request("epoch-current", "lease-current", hash, provider.clone());
-    delivery
-        .offer(provider_transport.node_id(), &current)
-        .await
-        .unwrap();
+    // 只写入可用授权，不调用会自行启动下载的 offer。这样任何下载都只能由被测查询触发。
+    db.upsert_flow_grant(&storage::FlowGrant {
+        node_id: provider_transport.node_id().0.to_vec(),
+        queue_sequence: 7,
+        pairing_id: "epoch-current".into(),
+        lease_token: "lease-current".into(),
+        content_hash: hash.to_vec(),
+        file_name: "IMG_0007.jpg".into(),
+        media_type: "image/jpeg".into(),
+        provider: provider_transport.local_addr().to_string(),
+        state: storage::FlowGrantState::Active,
+        receipt_id: None,
+        source: "auto".into(),
+        source_kind: Some("folder".into()),
+        source_album: Some("Clips".into()),
+        capture_at_ms: 1_700_000_000_123,
+        pair_group_id: None,
+        pair_role: None,
+        pair_kind: None,
+        pair_primary_hash: None,
+    })
+    .await
+    .unwrap();
 
     // Unknown epoch vs superseded lease: neither status starts a fetch.
     for (epoch, lease, expected) in [
@@ -3177,23 +3194,35 @@ async fn offer_records_the_item_source_the_phone_reported() {
     let mut old_wire =
         serde_json::to_value(request("epoch-current", "lease-old", [0x22; 32], provider)).unwrap();
     old_wire.as_object_mut().unwrap().remove("source");
+    old_wire.as_object_mut().unwrap().remove("capture_at_ms");
     let old: FlowFetchRequest = serde_json::from_value(old_wire).unwrap();
 
     delivery.offer(peer, &picked).await.unwrap();
     delivery.offer(peer, &old).await.unwrap();
 
-    let source = |seq| {
+    let grant = |seq| {
         let db = db.clone();
         async move {
             db.flow_grant(&peer.0, "epoch-current", seq)
                 .await
                 .unwrap()
                 .expect("offer persisted a grant")
-                .source
         }
     };
-    assert_eq!(source(8).await, "picked");
-    assert_eq!(source(7).await, "auto");
+    let picked_grant = grant(8).await;
+    assert_eq!(picked_grant.source, "picked");
+    assert_eq!(picked_grant.source_kind.as_deref(), Some("picked"));
+    let legacy = grant(7).await;
+    assert_eq!(legacy.source, "auto");
+    assert_eq!(legacy.source_kind.as_deref(), Some("library"));
+    assert_eq!(legacy.capture_at_ms, 0);
+    picked.queue_sequence = 9;
+    picked.source_kind = Some("folder".into());
+    picked.source_album = Some("ignored".into());
+    delivery.offer(peer, &picked).await.unwrap();
+    let conflicting = grant(9).await;
+    assert_eq!(conflicting.source_kind.as_deref(), Some("picked"));
+    assert_eq!(conflicting.source_album, None);
 }
 
 /// #2149：第二台已配对设备对库中已有 `hash` 发起 `flow.offer`（命中 NET-20 `complete_without_fetch`
@@ -3301,6 +3330,28 @@ async fn second_device_dedup_offer_records_asset_source_without_creating_second_
     assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
 }
 
+async fn assert_folder_meta(db: &Db, root: &std::path::Path, hash: &[u8; 32], name: &str) {
+    let sources = db.list_asset_sources(hash).await.unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s.source_kind == "folder" && s.source_album.as_deref() == Some(name)),
+        "{sources:?}"
+    );
+    assert_eq!(
+        db.get_asset(hash).await.unwrap().unwrap().taken_at,
+        Some(1_700_000_000_123)
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join(core_index::ALBUMS_SNAPSHOT_REL)).unwrap())
+            .unwrap();
+    assert!(snapshot["albums"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|album| album["name"] == name && album["items"][0]["hash"] == hex::encode(hash)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn flow_offer_propagates_source_album_into_source_albums_for_fresh_and_duplicate_paths() {
     let root = tempdir().unwrap();
@@ -3333,6 +3384,8 @@ async fn flow_offer_propagates_source_album_into_source_albums_for_fresh_and_dup
 
     let mut req = request("epoch-2188", "lease-2188", hash, ticket.clone());
     req.source_album = Some("Camera".into());
+    req.source_kind = Some("folder".into());
+    req.capture_at_ms = 1_700_000_000_123;
     delivery
         .offer(provider_transport.node_id(), &req)
         .await
@@ -3370,15 +3423,35 @@ async fn flow_offer_propagates_source_album_into_source_albums_for_fresh_and_dup
     assert_eq!(source_albums[0].album.name, "Camera");
     assert_eq!(source_albums[0].item_count, 1);
 
+    assert_folder_meta(&db, root.path(), &hash, "Camera").await;
     let mut dup_req = request("epoch-2188", "lease-2188-dup", hash, ticket);
     dup_req.queue_sequence = 8;
     dup_req.source_album = Some("Screenshots".into());
+    dup_req.source_kind = req.source_kind.clone();
+    dup_req.capture_at_ms = req.capture_at_ms;
     let dup_reply = delivery
         .offer(provider_transport.node_id(), &dup_req)
         .await
         .unwrap();
     assert_eq!(dup_reply.state, "completed");
 
+    assert_folder_meta(&db, root.path(), &hash, "Screenshots").await;
+    dup_req.lease_token = "lease-rebound".into();
+    dup_req.source_album = Some("Film".into());
+    let rebound = delivery
+        .offer(provider_transport.node_id(), &dup_req)
+        .await
+        .unwrap();
+    assert_eq!(rebound.state, "completed");
+    assert_folder_meta(&db, root.path(), &hash, "Film").await;
+    let bound = db
+        .flow_grant(&provider_transport.node_id().0, "epoch-2188", 8)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.source_album.as_deref(), Some("Film"));
+    assert_eq!(bound.source_kind.as_deref(), Some("folder"));
+    assert_eq!(bound.capture_at_ms, req.capture_at_ms);
     let (_, albums_after_dup) = db.list_albums_with_counts().await.unwrap();
     let names: Vec<_> = albums_after_dup
         .iter()
@@ -3647,6 +3720,9 @@ async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_da
         state: storage::FlowGrantState::Active,
         receipt_id: None,
         source: "auto".into(),
+        source_kind: Some("folder".into()),
+        source_album: Some("Cinema".into()),
+        capture_at_ms: 1_700_000_000_123,
         pair_group_id: Some("group-restart-99".into()),
         pair_role: Some("companion".into()),
         pair_kind: Some("live_photo".into()),
@@ -3719,6 +3795,7 @@ async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_da
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
+    assert_folder_meta(&db, root.path(), &hash_mov, "Cinema").await;
     let restored_pair = db.get_pair_by_primary(&hash_still).await.unwrap().expect(
         "re-offer after daemon restart must restore asset_pair even with different filename stem",
     );
@@ -4083,6 +4160,9 @@ async fn tc_core_038_suspend_awaiting_a_exit_does_not_interfere_with_b_takeover(
         state: storage::FlowGrantState::Active,
         receipt_id: None,
         source: "auto".into(),
+        source_kind: None,
+        source_album: None,
+        capture_at_ms: 0,
         pair_group_id: None,
         pair_role: None,
         pair_kind: None,
@@ -4324,6 +4404,9 @@ async fn tc_core_038_restart_distinguishes_durable_active_from_corrupt_completed
         state: storage::FlowGrantState::Active,
         receipt_id: None,
         source: "auto".into(),
+        source_kind: None,
+        source_album: None,
+        capture_at_ms: 0,
         pair_group_id: None,
         pair_role: None,
         pair_kind: None,
@@ -4345,6 +4428,9 @@ async fn tc_core_038_restart_distinguishes_durable_active_from_corrupt_completed
         state: storage::FlowGrantState::Active,
         receipt_id: None,
         source: "auto".into(),
+        source_kind: None,
+        source_album: None,
+        capture_at_ms: 0,
         pair_group_id: None,
         pair_role: None,
         pair_kind: None,

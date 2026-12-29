@@ -330,3 +330,22 @@ async fn slow_stat_keeps_the_verified_ticket_across_status_timeouts() {
         CompletedSlotObservation::None
     ));
 }
+
+#[test]
+fn flow_2482_source_kind_is_allowlisted_and_picked_never_creates_an_album() {
+    for (kind, expected) in [
+        (None, "library"),
+        (Some(" folder "), "folder"),
+        (Some("camera"), "camera"),
+        (Some("screenshot"), "screenshot"),
+        (Some("picked"), "library"),
+        (Some("unknown"), "library"),
+    ] {
+        let hint = normalized_source_hint("auto", kind, Some(" Clips "));
+        assert_eq!(hint.source_kind.as_deref(), Some(expected));
+        assert_eq!(hint.source_album.as_deref(), Some("Clips"));
+        let picked = normalized_source_hint("picked", kind, Some(" Clips "));
+        assert_eq!(picked.source_kind.as_deref(), Some("picked"));
+        assert_eq!(picked.source_album, None);
+    }
+}

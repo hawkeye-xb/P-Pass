@@ -458,13 +458,13 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
     }
 
     private func resolve(_ reply: FlowStatusReply, _ fetch: FlowFetchRequest, _ served: ServedProviderLease,
-                         viaOffer: Bool, sourceFault: Bool) throws -> DeliveryOutcome? {
+                         viaOffer: Bool, sourceFault: SourceFault?) throws -> DeliveryOutcome? {
         // 仅四字段核验通过的持久回执可以覆盖源故障。判定前不得改写重提记录。
         do {
             switch try flowStatusPollOutcome(reply) {
             case let .completed(receipt):
                 return try accept(receipt, fetch, served)
-            case _ where sourceFault:
+            case _ where sourceFault != nil:
                 break
             case let .failed(reason, delay):
                 retries.failed(fetch, retryAfterMs: delay)
@@ -480,11 +480,11 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             case .keepPolling:
                 return nil
             }
-        } catch where sourceFault {
+        } catch where sourceFault != nil {
             // 缺失或不匹配的回执不是成功，仍以本地已确认的故障为准。
         }
         provider.pause(served)
-        return .sourceMissing
+        return sourceFault?.outcome
     }
 
     private func waitForCompletion(_ r: Round, _ fetch: FlowFetchRequest, _ tuple: FlowTupleRef,
@@ -496,7 +496,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         var pollIndex = 0
         var failures = 0
         var lastBytes: Int64 = -1
-        var sourceFault = false
+        var sourceFault: SourceFault?
         var shouldPoll = false
 
         // 退避结束与 RPC 返回都是新的观测点。只认新的正高水位，不把连接事件、重读或零字节当恢复。
@@ -518,7 +518,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 }
             default: fault = nil
             }
-            sourceFault = window.phase != .awaitingDesktopCommit && (sourceFault || fault != nil)
+            sourceFault = window.phase == .awaitingDesktopCommit ? nil : (sourceFault ?? fault)
         }
 
         while true {
@@ -533,11 +533,11 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 while let (kind, data) = r.popEvent() {
                     if parseFlowPushOutcome(kind: kind, data: data, tuple: tuple) != nil { hinted = true }
                 }
-                if !shouldPoll && !hinted && !needsRecovery && !sourceFault && failures == 0 {
+                if !shouldPoll && !hinted && !needsRecovery && sourceFault == nil && failures == 0 {
                     try await sleep(timings.localStatusRecheckMs)
                     continue
                 }
-                if sourceFault { call = .status }
+                if sourceFault != nil { call = .status }
             }
             let sentBeforeCall = lastBytes
             let issued = call
@@ -550,9 +550,9 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             } catch {
                 try Task.checkCancellation()
                 observe()
-                if sourceFault {
+                if let sourceFault {
                     provider.pause(served)
-                    return .sourceMissing
+                    return sourceFault.outcome
                 }
                 if error is DesktopRejected { throw error }
                 if lastBytes > max(0, sentBeforeCall) {

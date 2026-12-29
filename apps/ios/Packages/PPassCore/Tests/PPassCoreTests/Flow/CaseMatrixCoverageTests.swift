@@ -60,7 +60,7 @@ enum MatrixRegistry {
         "R-02": .variant(["CaseMatrixTests/testR01_aNewPhotoIsImportedExactlyOnce", "DeliveryPortTests/testTheWireTupleIsTheOrderIdAndATerminalOfferReplyConfirmsWithoutWaiting"]),
         "R-03": .deviation(["FlowEngineTests/testALegacyOrderWhoseImportedHashNoLongerMatchesIsReplacedByANewRow", "FlowEngineIOSTests/testALegacyOrderWhoseICloudOriginalCannotBeFetchedIsLeftAsItIs"]),
         "R-04": .variant(["FlowEngineIOSTests/testLosingTheNetworkDuringAnICloudDownloadCountsNothing", "FlowEngineTests/testAnImportIsReleasedWhenTheRoundIsCancelledBeforeItIsDelivered"]),
-        "R-05": .same(["DeliveryPortTests/testASourceFaultWhileServingIsSourceMissing", "FlowEngineTests/testPeerPathAndSourceMissingOutcomesNeverCountAFailure"]),
+        "R-05": .same(["DeliveryPortTests/testDeletedWhileServingIsMissing", "DeliveryPortTests/testSourceChangedWhileServingIsNotMissing", "FlowEngineTests/testPeerPathAndSourceMissingOutcomesNeverCountAFailure"]),
         // C：传输循环、中断与失败
         "C-01": .variant(["FlowEngineTests/testPauseOnlyWhileRunningKeepsTheInFlightOrderAndResumeContinuesIt", "DeliveryPortTests/testCancellingADeliverySuspendsTheDesktopFetchInsteadOfCancellingIt", "DeliveryPortTests/testADesktopThatNeverAnswersFlowSuspendCannotHoldThePauseLongerThanTheBound", "EngineWithPortTests/testPauseSuspendsTheDesktopFetchAndResumeContinuesTheSameTuple"]),
         "C-02": .same(["FlowEngineIOSTests/testPauseSurvivesARestartAndTriggersDoNothing"]),

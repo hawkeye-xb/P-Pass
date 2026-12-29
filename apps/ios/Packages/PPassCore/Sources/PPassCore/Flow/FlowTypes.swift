@@ -250,6 +250,23 @@ public struct MediaSnapshot: Equatable, Sendable {
     }
 }
 
+/// 只在 lookup 到打开文件之间传递；不改变持久化版本或线上协议。
+public struct FolderFileIdentity: Equatable, Sendable {
+    public let device: Int32
+    public let inode: UInt64
+    public let mtimeSeconds: Int64
+    public let mtimeNanoseconds: Int64
+    public let size: Int64
+
+    public init(device: Int32, inode: UInt64, mtimeSeconds: Int64, mtimeNanoseconds: Int64, size: Int64) {
+        self.device = device
+        self.inode = inode
+        self.mtimeSeconds = mtimeSeconds
+        self.mtimeNanoseconds = mtimeNanoseconds
+        self.size = size
+    }
+}
+
 /// 传输一张照片需要的全部事实。
 public struct MediaDetails: Equatable, Sendable {
     public let snapshot: MediaSnapshot
@@ -260,7 +277,10 @@ public struct MediaDetails: Equatable, Sendable {
     /// 拍摄时刻（unix ms；0 = 不知道）。
     public let captureAtMs: Int64
 
-    public init(snapshot: MediaSnapshot, fileName: String, mimeType: String, sizeBytes: Int64, captureAtMs: Int64) {
+    public let folderIdentity: FolderFileIdentity?
+
+    public init(snapshot: MediaSnapshot, fileName: String, mimeType: String, sizeBytes: Int64, captureAtMs: Int64, folderIdentity: FolderFileIdentity? = nil) {
+        self.folderIdentity = folderIdentity
         self.snapshot = snapshot
         self.fileName = fileName
         self.mimeType = mimeType
@@ -270,7 +290,7 @@ public struct MediaDetails: Equatable, Sendable {
 
     /// 同一张照片，字节数换成导入时读到的实际值。
     public func withSize(_ sizeBytes: Int64) -> MediaDetails {
-        MediaDetails(snapshot: snapshot, fileName: fileName, mimeType: mimeType, sizeBytes: sizeBytes, captureAtMs: captureAtMs)
+        MediaDetails(snapshot: snapshot, fileName: fileName, mimeType: mimeType, sizeBytes: sizeBytes, captureAtMs: captureAtMs, folderIdentity: folderIdentity)
     }
 }
 
@@ -349,6 +369,8 @@ public enum ImportResult: Equatable, Sendable {
     case imported(handle: ImportHandle, sizeBytes: Int64)
     /// 照片库还列着、原图读不到（被删）。
     case sourceMissing
+    case sourceChanged
+    case referenceRejected
     /// iCloud 优化存储下原图不在本机且网络拉取失败（暂态，不计失败预算）；非网络错误应抛错。
     case originalUnavailable(reason: String)
     /// 本机空间不足导致临时文件写不下，不计失败预算、整体等待。
@@ -424,7 +446,8 @@ public struct DeliveryRequest: Equatable, Sendable {
 /// 一次传输的结局。
 public enum DeliveryOutcome: Equatable, Sendable {
     case confirmed(CompletionReceipt)
-    /// 原图没了 / 供数时内容变了：源已删，不计失败。
+    case sourceUnavailable
+    case sourceChanged
     case sourceMissing
     /// 这一张的问题：除桌面明确的永久失败外立即重试 1 次，仍失败记 FAILED、计次数。
     case itemFailure(String, retryable: Bool = true)
@@ -506,6 +529,12 @@ public protocol WakeScheduler: AnyObject, Sendable {
     func scheduleWhenConditionsMet(_ reason: WaitReason)
     /// 同步待传积压状态：有积压时挂载夜间插电长任务，清零后取消多余夜间唤醒。
     func setBacklog(_ hasBacklog: Bool)
+    /// 当前范围内最近的变化冷却到期时刻；nil 仅撤掉此唤醒。
+    func setCooldownWake(_ atMs: Int64?)
+}
+
+public extension WakeScheduler {
+    func setCooldownWake(_ atMs: Int64?) {}
 }
 
 // MARK: - 视图

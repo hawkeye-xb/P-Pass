@@ -47,7 +47,7 @@ struct SettingsScreen: View {
                 } else if case .trouble(let detail) = app.uiState {
                     Section {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(L.s("state_trouble"))
+                            Text(L.s(app.facts.troubleTextKey))
                                 .font(PPFont.cardTitle).foregroundStyle(PPColor.act)
                             Text(L.s("run_failed")).font(PPFont.cardBody).foregroundStyle(PPColor.ink60)
                             Button(L.s(showDetails ? "trouble_details_hide" : "trouble_details_show")) { showDetails.toggle() }

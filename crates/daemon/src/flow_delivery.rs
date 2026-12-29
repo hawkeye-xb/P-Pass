@@ -1952,13 +1952,14 @@ impl FlowDelivery {
                 |r| r.is_subscribed(peer).to_string()
             ),
         );
-        let grant = self.checked_request(peer, request).await?;
-        self.provider_for(&grant)?;
-        let hash = array32(&grant.content_hash).expect("validated by checked_request");
-        let slot_key = TupleSlotKey::of_grant(peer, &grant);
+        let checked = self.checked_request(peer, request).await?;
+        self.provider_for(&checked)?;
+        let hash = array32(&checked.content_hash).expect("validated by checked_request");
+        let slot_key = TupleSlotKey::of_grant(peer, &checked);
         let pair_hint = pair_hint_for_request(request);
 
         for _round in 0..4 {
+            let mut grant = checked.clone();
             self.tasks.wait_until_not_committing(&slot_key).await?;
 
             // 先查持久行：历史 completed 元组必须经实盘内容核验与快照 CAS（严禁未验盘直接重绑）。
@@ -1968,6 +1969,7 @@ impl FlowDelivery {
                 .await
                 .map_err(storage_error)?
             {
+                restore_missing_source_meta(&mut grant, request, &existing);
                 if existing.lease_token != grant.lease_token
                     || matches!(
                         existing.state,
@@ -1996,8 +1998,7 @@ impl FlowDelivery {
 
                     match inline {
                         InlineVerifyOutcome::Verified(copy) => {
-                            let source_hint =
-                                source_hint_for_grant(&grant, request.source_album.as_deref());
+                            let source_hint = source_hint_for_grant(&grant);
                             match self
                                 .ingestor
                                 .rebind_completed_flow_grant_verified_with_pair(
@@ -2181,7 +2182,6 @@ impl FlowDelivery {
                             root_handle.pinned_root(),
                             &copy,
                             &stored,
-                            request.source_album.as_deref(),
                             pair_hint.as_ref(),
                         )
                         .await
@@ -2367,11 +2367,10 @@ impl FlowDelivery {
         pinned_root: &platform::PinnedLibraryRoot,
         verified: &VerifiedDurableCopy,
         grant: &FlowGrant,
-        source_album: Option<&str>,
         pair_hint: Option<&core_index::PairHint>,
     ) -> Result<Option<FlowStatusReply>, DeliveryError> {
         let receipt_id = receipt_id()?;
-        let source_hint = source_hint_for_grant(grant, source_album);
+        let source_hint = source_hint_for_grant(grant);
         match self
             .ingestor
             .complete_duplicate_flow_grant_verified_with_pair(
@@ -2515,8 +2514,7 @@ impl FlowDelivery {
                         else {
                             return;
                         };
-                        let source_hint =
-                            source_hint_for_grant(&grant, request.source_album.as_deref());
+                        let source_hint = source_hint_for_grant(&grant);
                         let pair_hint = pair_hint_for_request(&request);
                         match delivery
                             .ingestor
@@ -2799,7 +2797,6 @@ impl FlowDelivery {
                                 root_handle.pinned_root(),
                                 &copy,
                                 &grant,
-                                request.source_album.as_deref(),
                                 pair_hint_for_request(&request).as_ref(),
                             )
                             .await
@@ -2946,7 +2943,6 @@ impl FlowDelivery {
                                     root_handle.pinned_root(),
                                     &copy,
                                     grant,
-                                    request.source_album.as_deref(),
                                     pair_hint_for_request(request).as_ref(),
                                 )
                                 .await?
@@ -3315,9 +3311,9 @@ impl FlowDelivery {
                     file_name: grant.file_name.clone(),
                     media_type: grant.media_type.clone(),
                     src_device: grant.node_id.clone(),
-                    capture_at_ms_hint: Some(request.capture_at_ms),
+                    capture_at_ms_hint: Some(grant.capture_at_ms),
                 },
-                &source_hint_for_grant(grant, request.source_album.as_deref()),
+                &source_hint_for_grant(grant),
                 pair_hint.as_ref(),
                 publish_hooks.as_ref(),
             )
@@ -3811,6 +3807,11 @@ impl FlowDelivery {
         if current.as_deref() != Some(request.pairing_id.as_str()) {
             return Err(DeliveryError::PairingMismatch);
         }
+        let hint = normalized_source_hint(
+            request.source.as_str(),
+            request.source_kind.as_deref(),
+            request.source_album.as_deref(),
+        );
         Ok(FlowGrant {
             node_id: peer.0.to_vec(),
             queue_sequence: request.queue_sequence as i64,
@@ -3824,6 +3825,9 @@ impl FlowDelivery {
             receipt_id: None,
             // #1272: recorded as the phone reported it; an old phone reports nothing → auto.
             source: request.source.as_str().into(),
+            source_kind: hint.source_kind,
+            source_album: hint.source_album,
+            capture_at_ms: request.capture_at_ms,
             // #2264: persist optional companion pair metadata so daemon restart respawn restores pairing.
             pair_group_id: request.pair_group_id.clone(),
             pair_role: request.pair_role.clone(),
@@ -4252,11 +4256,47 @@ fn storage_error(error: storage::StorageError) -> DeliveryError {
     DeliveryError::Storage(error.to_string())
 }
 
-fn source_hint_for_grant(grant: &FlowGrant, source_album: Option<&str>) -> core_index::SourceHint {
-    let kind = if grant.source == "picked" {
-        "picked"
-    } else {
-        "library"
+/// #2479 重启后必须由手机重新授权，不复活旧租约。只为同一配对、序号和内容补回缺省提示。
+fn restore_missing_source_meta(
+    grant: &mut FlowGrant,
+    request: &FlowFetchRequest,
+    existing: &FlowGrant,
+) {
+    if existing.content_hash != grant.content_hash {
+        return;
+    }
+    if grant.capture_at_ms == 0 {
+        grant.capture_at_ms = existing.capture_at_ms;
+    }
+    if existing.source != grant.source {
+        return;
+    }
+    let prior = source_hint_for_grant(existing);
+    if request.source_kind.is_none() && request.source_album.is_none() {
+        grant.source_kind.clone_from(&prior.source_kind);
+    }
+    if request.source_album.is_none() && grant.source_kind == prior.source_kind {
+        grant.source_album = prior.source_album;
+    }
+}
+
+fn source_hint_for_grant(grant: &FlowGrant) -> core_index::SourceHint {
+    normalized_source_hint(
+        &grant.source,
+        grant.source_kind.as_deref(),
+        grant.source_album.as_deref(),
+    )
+}
+
+fn normalized_source_hint(
+    source: &str,
+    source_kind: Option<&str>,
+    source_album: Option<&str>,
+) -> core_index::SourceHint {
+    let kind = match (source, source_kind.map(str::trim)) {
+        ("picked", _) => "picked",
+        (_, Some(kind @ ("folder" | "library" | "camera" | "screenshot"))) => kind,
+        _ => "library",
     };
     let album = if kind == "picked" {
         None

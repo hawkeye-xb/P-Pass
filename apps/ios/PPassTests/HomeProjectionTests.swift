@@ -7,6 +7,22 @@ import XCTest
 final class HomeProjectionTests: XCTestCase {
     typealias P = HomeProjection
 
+    func testStabilityWarningReplacesGenericFailureOnlyForChangingFiles() {
+        let counts = OrderCounts(byState: [.failed: 1], confirmed: 0, lastSuccessAt: 0,
+                                 missingSourceUnacknowledged: 0, missingSourceAcknowledged: 0, waitingForStability: 1)
+        let facts = FlowFacts().applying(counts: .success(counts))
+        XCTAssertEqual(facts.troubleTextKey, "state_waiting_for_stability")
+        XCTAssertEqual(FlowFacts(failed: 1).troubleTextKey, "state_trouble")
+    }
+
+    func testMixedFailuresKeepGenericTroubleMessage() {
+        let counts = OrderCounts(byState: [.failed: 2], confirmed: 0, lastSuccessAt: 0,
+                                 missingSourceUnacknowledged: 0, missingSourceAcknowledged: 0, waitingForStability: 1)
+        XCTAssertEqual(FlowFacts().applying(counts: .success(counts)).troubleTextKey, "state_trouble")
+        XCTAssertEqual(FlowFacts(failed: 2, waitingForStability: 2).troubleTextKey, "state_waiting_for_stability")
+        XCTAssertEqual(FlowFacts().troubleTextKey, "state_trouble")
+    }
+
     // MARK: BackupStatusTest
 
     func test_pending_over_zero_never_yields_all_safe() {

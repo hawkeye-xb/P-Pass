@@ -322,3 +322,6 @@
 
 "language_de" = "Deutsch";
 "language_ja" = "日本語";
+
+/* #2482：iOS 外部素材目录仍在写入。 */
+"state_waiting_for_stability" = "ファイルはまだ変更中です。保存が終わってから再試行してください。";

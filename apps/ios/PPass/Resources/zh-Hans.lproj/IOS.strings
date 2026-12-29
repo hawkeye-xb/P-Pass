@@ -350,3 +350,6 @@
 /* #2458: 德语与日语的语言自称保留在 IOS.strings，避免改动 Android 共用词条。 */
 "language_de" = "Deutsch";
 "language_ja" = "日本語";
+
+/* #2482：iOS 外部素材目录仍在写入。 */
+"state_waiting_for_stability" = "文件仍在变动，请等写入完成后重试。";

@@ -13,6 +13,8 @@ struct FolderRecord: Codable, Equatable {
     var bookmark: Data
     var status: String
     var items: [String: String]
+    /// 不折叠文件名的卷需按实际拼写打开文件；正常 NFC 路径不重复存储。
+    var diskSpellings: [String: String]?
 
     init(id: String, displayName: String, bookmark: Data, status: String = "registered", items: [String: String] = [:]) {
         self.id = id
@@ -104,16 +106,79 @@ enum FolderBookmarks {
 /// 相对路径规范化：拒绝绝对路径与 `..`，按字节判等以与 mediaId 保持一致。
 enum FolderPaths {
     static func normalize(_ raw: String) throws -> String {
-        guard !raw.hasPrefix("/") else { throw FolderSourceError(reason: "absolute path rejected") }
-        var parts: [String] = []
-        for part in raw.split(separator: "/", omittingEmptySubsequences: true) {
-            let p = String(part)
-            if p == "." { continue }
-            if p == ".." { throw FolderSourceError(reason: "parent segment rejected") }
-            parts.append(p)
+        guard !raw.utf8.contains(0) else { throw FolderSourceError(reason: "invalid path") }
+        let parts = raw.components(separatedBy: "/").filter { $0 != "." }
+        guard !parts.isEmpty, !parts.contains(""), !parts.contains("..") else {
+            throw FolderSourceError(reason: "unsafe path segment")
         }
-        guard !parts.isEmpty else { throw FolderSourceError(reason: "empty path") }
-        return parts.joined(separator: "/")
+        return parts.joined(separator: "/").precomposedStringWithCanonicalMapping
+    }
+
+    /// 保留枚举时的原始拼写，供完整枚举后检测同名冲突；未经边界校验不打开文件。
+    static func relative(root: URL, item: URL) throws -> String {
+        let base = canonicalComponents(root)
+        let path = canonicalComponents(item)
+        guard path.count > base.count, path.starts(with: base, by: same) else {
+            throw FolderSourceError(reason: "outside folder")
+        }
+        let raw = path[base.count...].joined(separator: "/")
+        _ = try normalize(raw)
+        return raw
+    }
+
+    // Foundation 仅对存在的完整路径消去 /private 前缀。子项刚被移走时，
+    // 两种拼写都以同一个已存在的系统目录为锚点，不能简单删除任意 /private 段。
+    private static let varAnchor = URL(fileURLWithPath: "/private/var").resolvingSymlinksInPath().standardizedFileURL.pathComponents
+
+    private static func canonicalComponents(_ url: URL) -> [String] {
+        let parts = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        if parts.starts(with: ["/", "private", "var"]) { return varAnchor + parts[3...] }
+        return parts
+    }
+
+    /// 对每段做不跟随链接的检查。只有可读根下确实不存在的文件才是 Missing。
+    static func checkedFile(root: URL, relativePath: String) throws -> URL? {
+        guard try normalize(relativePath) == relativePath else { throw FolderSourceError(reason: "invalid stored path") }
+        let fm = FileManager.default
+        func checkRoot() throws {
+            guard try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
+                  fm.isReadableFile(atPath: root.path) else { throw SourceUnavailable(reason: "root unavailable") }
+        }
+        do {
+            try checkRoot()
+            var url = root
+            for part in relativePath.components(separatedBy: "/") {
+                url.appendPathComponent(part)
+                let attrs: [FileAttributeKey: Any]
+                do { attrs = try fm.attributesOfItem(atPath: url.path) }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    try checkRoot()
+                    return nil
+                }
+                guard attrs[.type] as? FileAttributeType != .typeSymbolicLink else {
+                    throw FolderSourceError(reason: "symbolic link rejected")
+                }
+            }
+            _ = try relative(root: root, item: url)
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return nil }
+            guard try !isAlias(url) else { throw FolderSourceError(reason: "alias rejected") }
+            return url
+        } catch let error as FolderSourceError { throw error }
+        catch { throw SourceUnavailable(reason: "folder file unavailable") }
+    }
+
+    static func identity(of handle: FileHandle) throws -> FolderFileIdentity {
+        var metadata = stat()
+        guard fstat(handle.fileDescriptor, &metadata) == 0 else { throw SourceUnavailable(reason: "folder file stat failed") }
+        return FolderFileIdentity(device: metadata.st_dev, inode: metadata.st_ino,
+                                  mtimeSeconds: Int64(metadata.st_mtimespec.tv_sec),
+                                  mtimeNanoseconds: Int64(metadata.st_mtimespec.tv_nsec), size: metadata.st_size)
+    }
+
+    static func isAlias(_ url: URL) throws -> Bool {
+        let head = try FileHandle(forReadingFrom: url)
+        defer { try? head.close() }
+        return try head.read(upToCount: 4) == Data("book".utf8)
     }
 
     /// 按 UTF-8 字节判等，避免 Swift String 把组合字符与预组合字符判等。
@@ -249,51 +314,76 @@ final class FolderRegistry: @unchecked Sendable {
     func opaqueId(sourceId: String, relativePath: String) -> String {
         lock.lock(); defer { lock.unlock() }
         if let record = sources[sourceId] {
-            for (opaque, path) in record.items where FolderPaths.same(path, relativePath) {
-                return opaque
-            }
+            if let exact = record.items.keys.first(where: { key in
+                FolderPaths.same(record.diskSpellings?[key] ?? record.items[key]!, relativePath)
+            }) { return exact }
+            if let equivalent = record.items.first(where: { $0.value == relativePath }) { return equivalent.key }
         }
         let opaque = UUID().uuidString.lowercased()
-        if var record = sources[sourceId] {
-            record.items[opaque] = relativePath
+        if var record = sources[sourceId], let normalized = try? FolderPaths.normalize(relativePath) {
+            record.items[opaque] = normalized
+            if !FolderPaths.same(normalized, relativePath) {
+                if record.diskSpellings == nil { record.diskSpellings = [:] }
+                record.diskSpellings?[opaque] = relativePath
+            }
             sources[sourceId] = record
             persistLocked()
         }
         return opaque
     }
 
-    /// 拒绝持久化文件中带越界段的损坏路径。
     func relativePath(sourceId: String, opaqueId: String) -> String? {
         lock.lock(); defer { lock.unlock() }
-        guard let raw = sources[sourceId]?.items[opaqueId] else { return nil }
-        guard let safe = try? FolderPaths.normalize(raw), FolderPaths.same(safe, raw) else {
+        guard let record = sources[sourceId], let raw = record.items[opaqueId] else { return nil }
+        let disk = record.diskSpellings?[opaqueId] ?? raw
+        guard let safe = try? FolderPaths.normalize(disk), safe == raw, safe == disk else {
             logger.log("folder \(sourceId): refusing unsafe stored path (\(LogRedact.id(opaqueId)))")
             return nil
         }
-        return safe
+        return disk
     }
 
-    /// 仅在完整枚举成功后调用对账，返回缺席 opaqueId 集合。
     func reconcile(sourceId: String, observedPaths: [String]) throws -> Set<String> {
+        try mapEnumeration(sourceId: sourceId, observedPaths: observedPaths).missing
+    }
+
+    /// 同一把锁内先认领全部精确匹配，再回退到唯一等价项，避免遍历顺序抢走旧 ID。
+    func mapEnumeration(sourceId: String, observedPaths: [String]) throws -> (ids: [String], missing: Set<String>) {
         lock.lock(); defer { lock.unlock() }
-        guard var record = sources[sourceId] else { return [] }
-        var seen: Set<String> = []
-        let normalized = try observedPaths.map { try FolderPaths.normalize($0) }
-        for path in normalized {
-            if let (opaque, _) = record.items.first(where: { FolderPaths.same($0.value, path) }) {
-                seen.insert(opaque)
-                continue
+        guard let old = sources[sourceId] else { throw FolderSourceError(reason: "source removed") }
+        var record = old
+        var spellings = old.diskSpellings ?? [:]
+        var exact: [Data: String] = [:]
+        for (key, path) in old.items { exact[Data((spellings[key] ?? path).utf8)] = key }
+        let previous = Dictionary(grouping: old.items.keys, by: { old.items[$0]! })
+        let normalized = try observedPaths.map(FolderPaths.normalize)
+        let groups = Dictionary(grouping: observedPaths.indices, by: { normalized[$0] })
+        var ids = Array(repeating: "", count: observedPaths.count)
+        var changed = false
+        for (name, indices) in groups {
+            let candidates = previous[name] ?? []
+            let collision = indices.count > 1 || candidates.count > 1
+            if indices.count > 1 { logger.log("folder: canonically equivalent filenames; retaining distinct spellings") }
+            for i in indices {
+                let raw = observedPaths[i]
+                let key = exact[Data(raw.utf8)] ?? (collision ? nil : candidates.first) ?? UUID().uuidString.lowercased()
+                ids[i] = key
+                let stored = collision ? raw : name
+                if let prior = old.items[key], FolderPaths.same(prior, stored), FolderPaths.same(spellings[key] ?? prior, raw) { continue }
+                changed = true
+                record.items[key] = stored
+                spellings[key] = FolderPaths.same(stored, raw) ? nil : raw
             }
-            let opaque = UUID().uuidString.lowercased()
-            record.items[opaque] = path
-            seen.insert(opaque)
         }
-        let missing = Set(record.items.keys).subtracting(seen)
-        sources[sourceId] = record
-        persistLocked()
-        return missing
+        try Task.checkCancellation()
+        if changed {
+            record.diskSpellings = spellings.isEmpty ? nil : spellings
+            sources[sourceId] = record
+            guard persistLocked() else {
+                sources[sourceId] = old
+                throw FolderSourceError(reason: "item mapping save failed")
+            }
+        }
+        return (ids, Set(old.items.keys).subtracting(ids))
     }
 }
-
-
-

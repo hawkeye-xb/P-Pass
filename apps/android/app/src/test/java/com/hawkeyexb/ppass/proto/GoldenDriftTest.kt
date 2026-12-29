@@ -115,6 +115,17 @@ class GoldenDriftTest {
         check("snapshots__backup_commit_with_generation", BackupCommit.serializer())
     @Test fun diagStatus() = check("snapshots__diag_status", DiagStatus.serializer())
     @Test fun assetMetaMotionClip() = check("snapshots__asset_meta_motion_clip", TimelinePage.serializer())
+    @Test fun folderOfferPreservesPairAndCaptureFields() {
+        val golden = goldenJson("snapshots__flow_fetch_request_pair_meta") as JsonObject
+        val serializer = FlowFetchRequest.serializer()
+        val folder = ProtoJson.decodeFromJsonElement(serializer, golden).copy(sourceKind = "folder")
+        val encoded = ProtoJson.encodeToJsonElement(serializer, folder) as JsonObject
+        assertEquals("folder", ProtoJson.decodeFromJsonElement(serializer, encoded).sourceKind)
+        for (key in listOf("source_album", "capture_at_ms", "pair_group_id", "pair_role", "pair_kind", "pair_primary_hash")) {
+            assertEquals(key, golden.getValue(key), encoded.getValue(key))
+        }
+    }
+
     @Test fun flowFetchRequestPairMeta() = check("snapshots__flow_fetch_request_pair_meta", FlowFetchRequest.serializer())
     @Test fun helloM25Capabilities() = check("snapshots__hello_m25_capabilities", Hello.serializer())
     @Test fun flowSupersedeRequest() = check("snapshots__flow_supersede_request", FlowSupersedeRequest.serializer())
