@@ -135,8 +135,10 @@ final class FakeMedia: MediaSource, @unchecked Sendable {
 
     /// 设了就由 lookup 抛这个错（来源整体不可用）；nil = 照常。
     let lookupThrows = Locked<Error?>(nil)
+    let lookups = Locked<[String]>([])
 
     func lookup(_ mediaId: String) async throws -> MediaDetails? {
+        lookups.update { $0.append(mediaId) }
         if let e = lookupThrows.get() { throw e }
         guard let p = state.get().photos.first(where: { MediaOrder.same($0.mediaId, mediaId) }) else { return nil }
         return MediaDetails(snapshot: snapshot(p), fileName: "IMG_\(p.n).HEIC", mimeType: p.video ? "video/quicktime" : "image/heic", sizeBytes: sizeUnknownBeforeImport.get() ? 0 : p.size, captureAtMs: 0)

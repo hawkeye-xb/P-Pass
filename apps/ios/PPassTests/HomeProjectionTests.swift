@@ -1,4 +1,4 @@
-import PPassCore
+@testable import PPassCore
 import XCTest
 @testable import PPass
 
@@ -33,6 +33,19 @@ final class HomeProjectionTests: XCTestCase {
         XCTAssertEqual(SyncRow.reason(.read), "无法读取文件")
         XCTAssertEqual(SyncRow.reason(nil), "备份失败，原因未知")
         XCTAssertEqual(SyncRow.size(nil), "大小未知")
+    }
+
+    func test2508UnavailableSourceShowsReasonWithoutRetryButton() {
+        L.apply(.zh)
+        defer { L.reset() }
+        for clip: Int64? in [nil, 7] {
+            let id = SyncItem.ID(orderId: 1, companionId: clip, pairingId: "pair", version: "v1")
+            let item = SyncItem(id: id, mediaId: "asset", fileName: nil, sizeBytes: nil, failed: false,
+                                lastError: nil, sourceUnavailable: true)
+            let row = SyncRow(item, view: nil)
+            XCTAssertEqual(row.status, "有备份来源暂时访问不了，恢复访问后继续备份。")
+            XCTAssertFalse(row.canRetry)
+        }
     }
 
     // MARK: BackupStatusTest

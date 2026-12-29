@@ -343,8 +343,9 @@ struct SyncRow: Identifiable, Equatable {
         let sending = primary && view?.currentOrderId == item.id.orderId
         let preparing = primary && view?.fetchingMediaId == item.mediaId
         size = Self.size(item.sizeBytes ?? (sending ? view?.currentTotalBytes : nil))
-        canRetry = item.failed && !sending && !preparing
-        if canRetry { status = Self.reason(item.lastError) }
+        canRetry = item.failed && !item.sourceUnavailable && !sending && !preparing
+        if item.sourceUnavailable { status = L.s("state_waiting_source_unavailable") }
+        else if canRetry { status = Self.reason(item.lastError) }
         else if item.uploadingCompanion { status = L.s("sync_sending") }
         else if (sending || preparing), let view { status = TransferText.stage(view) }
         else { status = L.s("sync_waiting") }

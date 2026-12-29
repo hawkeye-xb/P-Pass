@@ -738,8 +738,11 @@ public actor FlowEngine {
 
     private struct OpenLedger: Equatable {
         let pair: String
-        let orders: [Order]
-        let clips: [CompanionOrder]
+        struct Entry: Equatable {
+            let order: Order
+            let clip: CompanionOrder?
+        }
+        var entries: [Entry] = []
     }
     private var syncCache: (ledger: OpenLedger, items: [SyncItem])?
     private var syncRevision: UInt64 = 0
@@ -762,20 +765,23 @@ public actor FlowEngine {
 
     public func syncItems(refreshMedia: Bool = true) async throws -> [SyncItem] {
         guard let pair = pairingId() else { syncCache = nil; return [] }
-        let ledger = OpenLedger(pair: pair, orders: try store.currentInStates(OrderState.open).filter { $0.pairingId == pair },
-                                clips: try store.companionOrders(inStates: CompanionOrderState.open).filter { $0.pairingId == pair })
+        try Task.checkCancellation()
+        var ledger = OpenLedger(pair: pair)
+        for order in try store.currentInStates(OrderState.open) where order.pairingId == pair && inScope(order.bucketId) {
+            ledger.entries.append(.init(order: order, clip: nil))
+        }
+        for clip in try store.companionOrders(inStates: CompanionOrderState.open) where clip.pairingId == pair {
+            guard let order = try store.currentForMedia(clip.mediaId), order.pairingId == pair,
+                  order.state == .confirmed, order.contentHash == clip.primaryHash, inScope(order.bucketId) else { continue }
+            ledger.entries.append(.init(order: order, clip: clip))
+        }
         if !refreshMedia, let cache = syncCache, cache.ledger == ledger { return cache.items }
         syncRevision &+= 1
         let revision = syncRevision
         syncCache = nil
         var items: [SyncItem] = []
-        for order in ledger.orders {
-            if let item = try await syncItem(order, clip: nil) { items.append(item) }
-        }
-        for clip in ledger.clips {
-            guard let order = try store.currentForMedia(clip.mediaId), order.pairingId == pair,
-                  order.state == .confirmed, order.contentHash == clip.primaryHash else { continue }
-            if let item = try await syncItem(order, clip: clip) { items.append(item) }
+        for entry in ledger.entries {
+            if let item = try await syncItem(entry.order, clip: entry.clip) { items.append(item) }
         }
         guard pairingId() == pair else { return [] }
         if revision == syncRevision { syncCache = (ledger, items) }
@@ -784,13 +790,27 @@ public actor FlowEngine {
 
     private func syncItem(_ order: Order, clip: CompanionOrder?) async throws -> SyncItem? {
         try Task.checkCancellation()
-        guard let details = try await media.lookup(order.mediaId), inScope(details.snapshot.bucketId),
-              MediaOrder.same(details.snapshot.sourceVersion, order.sourceVersion),
-              let current = try store.currentForMedia(order.mediaId), current.id == order.id,
-              current.state == order.state else { return nil }
         let id = SyncItem.ID(orderId: order.id, companionId: clip?.id, pairingId: order.pairingId, version: order.sourceVersion)
+        // 读取元数据会打开目录授权；已从范围移除的来源绝不访问。只隔离来源失效，其他错误原样抛出。
+        guard inScope(order.bucketId) else { return nil }
+        let details: MediaDetails?
+        do {
+            guard let actual = try await media.lookup(order.mediaId), inScope(actual.snapshot.bucketId),
+                  MediaOrder.same(actual.snapshot.sourceVersion, order.sourceVersion) else { return nil }
+            details = actual
+        } catch is SourceUnavailable {
+            details = nil
+        }
+        try Task.checkCancellation()
+        guard inScope(order.bucketId), let current = try store.currentForMedia(order.mediaId), current.id == order.id,
+              current.state == order.state else { return nil }
+        if let clip, try store.companionOrder(clip.id)?.state != clip.state { return nil }
+        guard let details else {
+            // 无法复核当前版本：明确标成暂不可用，不把旧版失败算成可重试的新失败。
+            return SyncItem(id: id, mediaId: order.mediaId, fileName: clip == nil ? order.fileName : clip?.fileName,
+                            sizeBytes: nil, failed: false, lastError: nil, sourceUnavailable: true)
+        }
         if let clip {
-            guard try store.companionOrder(clip.id)?.state == clip.state else { return nil }
             // 配对视频与静图不是同一文件；没有视频元数据时绝不用静图尺寸。
             return SyncItem(id: id, mediaId: order.mediaId, fileName: clip.fileName, sizeBytes: nil,
                             failed: clip.state == .failed, lastError: clip.lastError, uploadingCompanion: clip.state == .uploading)
@@ -801,10 +821,14 @@ public actor FlowEngine {
     }
 
     public func retrySyncItem(_ id: SyncItem.ID) async throws -> (accepted: Bool, generation: UInt64?) {
-        guard pairingId() == id.pairingId, let order = try store.get(id.orderId),
-              let details = try await media.lookup(order.mediaId), inScope(details.snapshot.bucketId),
+        try Task.checkCancellation()
+        guard pairingId() == id.pairingId, let order = try store.get(id.orderId), order.pairingId == id.pairingId,
+              inScope(order.bucketId) else { return (false, nil) }
+        let details = try await media.lookup(order.mediaId)
+        try Task.checkCancellation()
+        guard let details, inScope(order.bucketId), inScope(details.snapshot.bucketId),
               MediaOrder.same(details.snapshot.sourceVersion, id.version),
-              writeAllowed(), pairingId() == id.pairingId, !Task.isCancelled,
+              writeAllowed(), pairingId() == id.pairingId,
               try store.retrySyncItem(id, audit: audit(AuditKinds.roundControlled, ["action": "retry"])) else {
             return (false, nil)
         }

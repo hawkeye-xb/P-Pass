@@ -633,4 +633,5 @@ public struct SyncItem: Identifiable, Equatable, Sendable {
     public let failed: Bool
     public let lastError: SyncFailure?
     public var uploadingCompanion = false
+    public var sourceUnavailable = false
 }
