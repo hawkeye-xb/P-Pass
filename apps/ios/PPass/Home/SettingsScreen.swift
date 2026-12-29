@@ -50,10 +50,10 @@ struct SettingsScreen: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 if app.facts.failed > 0 {
-                                    Text(app.facts.failureSummary)
+                                    SyncText(app.facts.failureSummary)
                                         .font(PPFont.cardTitle).foregroundStyle(PPColor.act)
                                 }
-                                Text(L.s("sync_details")).font(PPFont.cardBody)
+                                SyncText(L.s("sync_details")).font(PPFont.cardBody)
                             }
                         }
                         .accessibilityIdentifier("syncDetailsLink")
@@ -674,12 +674,12 @@ private struct SyncDetailsScreen: View {
                     ForEach(items.map { SyncRow($0, view: app.facts.view) }) { row in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(row.name).font(PPFont.cardTitle).lineLimit(2).truncationMode(.middle)
-                                Text("\(row.size) · \(row.status)").font(PPFont.cardBody).foregroundStyle(PPColor.ink60)
+                                SyncText(row.name).font(PPFont.cardTitle).lineLimit(2).truncationMode(.middle)
+                                SyncText("\(row.size) · \(row.status)").font(PPFont.cardBody).foregroundStyle(PPColor.ink60)
                             }
                             Spacer()
                             if row.canRetry {
-                                Button(L.s("sync_retry")) {
+                                Button {
                                     retrying = row.id
                                     Task {
                                         defer { retrying = nil }
@@ -688,13 +688,14 @@ private struct SyncDetailsScreen: View {
                                             revision += 1
                                         } catch { load.receive(nil) }
                                     }
-                                }
+                                } label: { SyncText(L.s("sync_retry")) }
+                                .syncAction("retry-\(row.id.orderId)")
                                 .buttonStyle(.borderless).disabled(retrying != nil)
                             }
                         }
                     }
                 } else { ProgressView() }
-            } footer: { Text(L.s("sync_release_note")) }
+            } footer: { SyncText(L.s("sync_release_note")) }
         }
         .navigationTitle(L.s("sync_details"))
         .navigationBarTitleDisplayMode(.inline)

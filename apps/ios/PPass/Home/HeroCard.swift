@@ -214,13 +214,13 @@ struct HeroCard: View {
                         .accessibilityIdentifier("hero_progress_line2")
                 } else if case .sending(let done, let total, let file) = state, let v {
                     let stage = TransferText.stage(v)
-                    Text(v.currentFileName == nil ? stage : "\(stage) · \(file)")
+                    SyncText(v.currentFileName == nil ? stage : "\(stage) · \(file)")
                         .font(PPFont.sans(13.5, .medium)).foregroundStyle(PPColor.ink60)
                         .lineLimit(1).truncationMode(.middle)
                         .reportHeroFrame("hero_progress_line1")
                         .accessibilityIdentifier("hero_progress_line1")
                     let bytes = TransferText.bytes(v.currentBytesSent, v.currentTotalBytes)
-                    Text(slowSeconds.map { L.f("state_sending_slow", $0) }
+                    SyncText(slowSeconds.map { L.f("state_sending_slow", $0) }
                          ?? bytes.map { L.f("state_sending_detail", $0, done, total) } ?? L.f("state_sending", done, total))
                         .font(PPFont.sans(13)).foregroundStyle(slow ? PPColor.waiting : PPColor.ink60).lineLimit(1)
                         .reportHeroFrame("hero_progress_line2")

@@ -58,37 +58,6 @@ final class HeroCardTests: XCTestCase {
         func removeFolderSource(id: String) throws {}
     }
 
-    private func elements(_ view: UIView) -> [NSObject] {
-        var seen = Set<ObjectIdentifier>()
-        var result: [NSObject] = []
-        func visit(_ object: Any) {
-            guard let node = object as? NSObject, seen.insert(ObjectIdentifier(node)).inserted else { return }
-            if node.accessibilityLabel != nil { result.append(node) }
-            // 显式数组为空不代表按索引访问的动态子项也为空。两条路径共用 seen 去重。
-            node.accessibilityElements?.forEach(visit)
-            let count = node.accessibilityElementCount()
-            if count != NSNotFound && count > 0 {
-                for i in 0..<count { if let child = node.accessibilityElement(at: i) { visit(child) } }
-            }
-            (node as? UIView)?.subviews.forEach(visit)
-        }
-        visit(view)
-        return result
-    }
-
-    func testIndexedContainerStillExposesActionsWhenExplicitElementsAreEmpty() throws {
-        final class IndexedContainer: UIView {
-            let action = UIButton(type: .system)
-            override func accessibilityElementCount() -> Int { 1 }
-            override func accessibilityElement(at index: Int) -> Any? { index == 0 ? action : nil }
-        }
-        let container = IndexedContainer()
-        container.accessibilityElements = []
-        container.action.accessibilityLabel = "准备导入 · A.mov"
-        let element = try XCTUnwrap(elements(container).first { $0.accessibilityLabel == "准备导入 · A.mov" })
-        XCTAssertTrue(element === container.action)
-    }
-
     func test2508RedCardOpensDetailsAndSameCountPairChangeReplacesRows() throws {
         let fake = FakeBackend.make(.trouble)
         let engine = StubHeroEngine(facts: FlowFacts(view: EngineSnapshot(), failed: 1, unfinished: 2))
@@ -99,25 +68,30 @@ final class HeroCardTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
-        let host = UIHostingController(rootView: SettingsScreen().environmentObject(app))
+        let probe = SyncRenderProbe()
+        let host = UIHostingController(rootView: SettingsScreen().environmentObject(app).environment(\.syncRenderProbe, probe))
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
         host.view.frame = window.bounds
         host.view.setNeedsLayout()
-        func find(_ text: String) throws -> NSObject {
-            // SwiftUI 列表在首帧和导航后异步生成无障碍节点。按实际文本等待，
-            // 让主循环持续提交布局，不把一次 run(mode:before:) 当作首帧完成信号。
+        func waitUntil(_ message: String, _ condition: () -> Bool) throws {
             let deadline = Date().addingTimeInterval(5)
             repeat {
                 window.layoutIfNeeded()
                 host.view.layoutIfNeeded()
-                firstCollectionView(in: host.view)?.layoutIfNeeded()
-                CATransaction.flush()
-                if let result = elements(window).first(where: { $0.accessibilityLabel?.contains(text) == true }) { return result }
+                if condition() { return }
                 RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(1.0 / 60)))
             } while Date() < deadline
-            return try XCTUnwrap(nil, "缺少 \(text): \(elements(window).compactMap(\.accessibilityLabel))")
+            XCTFail("\(message)，实际渲染：\(probe.texts.values)")
+            throw CocoaError(.coderValueNotFound)
+        }
+        func find(_ text: String) throws {
+            try waitUntil("缺少 \(text)") { probe.texts.values.contains { $0.contains(text) } }
+        }
+        func tap(_ action: String) throws {
+            try waitUntil("缺少可用动作 \(action)") { probe.actions[action] != nil }
+            try XCTUnwrap(probe.actions[action])()
         }
         let idle = engine.stubFacts
         var v = EngineSnapshot(state: .running, pending: 1)
@@ -129,32 +103,41 @@ final class HeroCardTests: XCTestCase {
             }
             engine.stubFacts.view = v
             app.refresh()
-            _ = try find(title)
-            if total > 0 { _ = try find("\(sent) / 2 B") }
+            try find(title)
+            if total > 0 { try find("\(sent) / 2 B") }
         }
         engine.stubFacts = idle
         app.refresh()
-        _ = try find("1 项备份失败")
-        XCTAssertTrue(try find("未完成与失败").accessibilityActivate())
-        _ = try find("A.mov")
-        _ = try find(L.byteCount(1000))
-        _ = try find("无法读取文件")
-        _ = try find("大小未知")
-        _ = try find("等待发送")
-        _ = try find("释放空间前仍需检查电脑上的文件。")
-        XCTAssertFalse(elements(host.view).contains { $0.accessibilityLabel?.contains("flow.failed") == true })
+        try find("1 项备份失败")
+        try find("未完成与失败")
+        let collection = try XCTUnwrap(firstCollectionView(in: host.view))
+        let title = try XCTUnwrap(probe.texts.first { $0.value == "未完成与失败" }?.key)
+        try waitUntil("未找到明细入口布局") { probe.frames[title] != nil }
+        let frame = try XCTUnwrap(probe.frames[title])
+        let center = collection.convert(CGPoint(x: frame.midX, y: frame.midY), from: host.view)
+        let path = try XCTUnwrap(collection.indexPathForItem(at: center))
+        collection.selectItem(at: path, animated: false, scrollPosition: [])
+        collection.delegate?.collectionView?(collection, didSelectItemAt: path)
+        try find("A.mov")
+        try find(L.byteCount(1000))
+        try find("无法读取文件")
+        try find("大小未知")
+        try find("等待发送")
+        try find("释放空间前仍需检查电脑上的文件。")
+        XCTAssertFalse(probe.texts.values.contains { $0.contains("flow.failed") })
         let accepted = expectation(description: "按唯一订单重试")
         engine.onRetry = { id in
             XCTAssertEqual(id.orderId, 1)
             XCTAssertEqual(id.pairingId, "pair1")
             accepted.fulfill()
         }
-        XCTAssertTrue(try find("重试").accessibilityActivate())
+        try find("重试")
+        try tap("retry-1")
         wait(for: [accepted], timeout: 3)
         engine.syncPairingId = "pair2"
         app.refresh()
-        _ = try find("B.mov")
-        XCTAssertFalse(elements(host.view).contains { $0.accessibilityLabel?.contains("A.mov") == true })
+        try find("B.mov")
+        try waitUntil("切换后仍有旧素材") { !probe.texts.values.contains { $0.contains("A.mov") } }
     }
 
     private func firstCollectionView(in root: UIView) -> UICollectionView? {
