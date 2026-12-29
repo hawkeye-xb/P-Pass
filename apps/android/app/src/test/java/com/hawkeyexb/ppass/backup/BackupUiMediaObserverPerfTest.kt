@@ -491,7 +491,7 @@ class BackupUiMediaObserverPerfTest {
         override suspend fun remainingSnapshot(): RemainingSnapshot = RemainingSnapshot(count = 0, takenAtMs = 0L, targets = emptyList())
         override suspend fun cancelRemaining(snapshot: RemainingSnapshot) = Unit
         override suspend fun restoreSkipped() = Unit
-        override fun syncDetails() = emptyList<com.hawkeyexb.ppass.backup.flow.SyncRow>()
+        override fun invalidateSyncRows() = Unit
         override suspend fun retryOne(key: com.hawkeyexb.ppass.backup.flow.RetryKey) = false
         override suspend fun retryFailed() = Unit
         override fun onMediaChanged() {

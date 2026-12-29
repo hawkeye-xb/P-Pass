@@ -364,11 +364,10 @@ internal class FlowEngine(
         restored
     }
 
-    /** 仅在明细打开时由 IO 线程读取元数据；查库期间换配对则丢弃快照。 */
-    fun syncDetails(): List<SyncRow> {
+    /** 首页和明细共用同一批有效订单，由 IO 线程增量读取元数据；查库期间换配对则丢弃快照。 */
+    fun syncDetails(index: SyncRowIndex = SyncRowIndex()): List<SyncRow> {
         val pid = pairingId() ?: return emptyList()
-        val orders = store.currentInStates(OPEN).filter { it.pairingId == pid.value && inScope(it.bucketId, it.dateAddedSec, it.mediaId) }
-        val rows = syncRows(orders, pid.value, media::lookup)
+        val rows = index.project(store.currentInStates(OPEN), pid.value, inScope, media::lookup)
         return if (pid == pairingId()) rows else emptyList()
     }
 

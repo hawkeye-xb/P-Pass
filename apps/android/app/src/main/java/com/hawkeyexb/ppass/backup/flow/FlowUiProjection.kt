@@ -69,7 +69,7 @@ data class FlowProjection(
             view: EngineView?,
             sinceSec: Long? = null,
             scopeTimeOf: ScopeTimeOf? = null,
-            pairingId: String? = null,
+            details: List<SyncRow>? = null,
         ): FlowProjection {
             val scoped = store.countCurrentByState(bucketIds, sinceSec, scopeTimeOf)
             val all = if (bucketIds == null && sinceSec == null) scoped else store.countCurrentByState(null)
@@ -78,9 +78,9 @@ data class FlowProjection(
                 view = view,
                 confirmed = store.countConfirmedPresent(bucketIds, sinceSec, scopeTimeOf),
                 inScopeTotal = inScopeTotal,
-                failed = if (pairingId == null) all[OrderState.FAILED] ?: 0L else
-                    store.currentInStates(setOf(OrderState.FAILED)).count { it.pairingId == pairingId }.toLong(),
-                unfinished = OrderState.entries.filter { it.isOpen }.sumOf { all[it] ?: 0L },
+                details = details,
+                failed = details?.count { it.failure != null }?.toLong() ?: scoped[OrderState.FAILED] ?: 0L,
+                unfinished = details?.size?.toLong() ?: OrderState.entries.filter { it.isOpen }.sumOf { scoped[it] ?: 0L },
                 lastSuccessAt = store.lastConfirmedAtMs(),
                 missingSourceUnacknowledged = store.countSourceMissingSkipped(afterMs = ackAt),
                 missingSourceAcknowledged = if (ackAt > 0) store.countSourceMissingSkipped(afterMs = 0L, upToMs = ackAt) else 0L,
@@ -99,9 +99,11 @@ data class FlowProjection(
             inScopeTotal: Long?,
             remaining: Long? = null,
             scopeTimeOf: ScopeTimeOf? = null,
+            details: List<SyncRow>? = null,
         ): FlowProjection = facts(
             store, control, bucketIds, inScopeTotal,
             scopeTimeOf = scopeTimeOf,
+            details = details,
             view = remaining?.let {
                 engineViewOf(status, ViewFacts(paused = control.paused(), waitReason = control.waitReason(), pending = it.toInt()))
             },

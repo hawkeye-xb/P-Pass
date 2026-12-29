@@ -29,17 +29,43 @@ internal fun CurrentItem.stageRes() = when {
     else -> R.string.sync_sending
 }
 
-internal fun syncRows(orders: List<Order>, pairingId: String, lookup: (Long) -> MediaDetails?): List<SyncRow> =
-    orders.mapNotNull { order ->
-        if (!order.state.isOpen || order.pairingId != pairingId) return@mapNotNull null
-        val media = lookup(order.mediaId)
-        if (media != null && (media.snapshot.mediaId != order.mediaId || media.snapshot.sourceVersion != order.sourceVersion)) return@mapNotNull null
-        val failure = if (order.state != OrderState.FAILED) null else when (order.lastError) {
-            OrderError.READ -> R.string.sync_error_read
-            OrderError.CONNECTION -> R.string.sync_error_connection
-            OrderError.SAVE -> R.string.sync_error_save
-            else -> R.string.sync_error_unknown
-        }
-        SyncRow(order.retryKey(), order.fileName ?: media?.fileName.displayNameOnly(),
-            media?.sizeBytes?.takeIf { it > 0 }, failure, failure != null && media != null)
+private fun Order.syncRow(media: MediaDetails?): SyncRow? {
+    if (media != null && (media.snapshot.mediaId != mediaId || media.snapshot.sourceVersion != sourceVersion)) return null
+    val failure = if (state != OrderState.FAILED) null else when (lastError) {
+        OrderError.READ -> R.string.sync_error_read
+        OrderError.CONNECTION -> R.string.sync_error_connection
+        OrderError.SAVE -> R.string.sync_error_save
+        else -> R.string.sync_error_unknown
     }
+    return SyncRow(retryKey(), fileName ?: media?.fileName.displayNameOnly(),
+        media?.sizeBytes?.takeIf { it > 0 }, failure, failure != null && media != null)
+}
+
+/** 每个首页会话只保留当前开放订单的投影（包括已失效的空结果），不缓存路径或 URI。
+ * 账本变更只查新增/变化项；相册、范围、权限变化及回到前台时由 holder 统一失效。 */
+internal class SyncRowIndex {
+    private var entries = emptyMap<Order, SyncRow?>()
+
+    @Synchronized fun invalidate() { entries = emptyMap() }
+
+    @Synchronized fun project(
+        orders: List<Order>,
+        pairingId: String,
+        inScope: (Long, Long, Long) -> Boolean,
+        lookup: (Long) -> MediaDetails?,
+    ): List<SyncRow> {
+        val next = LinkedHashMap<Order, SyncRow?>()
+        for (order in orders) {
+            if (order.pairingId != pairingId || !order.state.isOpen) continue
+            next[order] = if (order in entries) entries[order] else {
+                val media = lookup(order.mediaId)
+                val snapshot = media?.snapshot
+                if (inScope(snapshot?.bucketId ?: order.bucketId, snapshot?.dateAddedSec ?: order.dateAddedSec, order.mediaId)) {
+                    order.syncRow(media)
+                } else null
+            }
+        }
+        entries = next
+        return next.values.filterNotNull()
+    }
+}

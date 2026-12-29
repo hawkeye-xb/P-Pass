@@ -58,14 +58,14 @@ class SyncStageTest {
         add(3, OrderState.CONFIRMED, name = "done.jpg")
         add(4, OrderState.FAILED, "B", "foreign.jpg")
         var pair by mutableStateOf("A")
-        val rows = syncRows(store.currentInStates(OrderState.entries.toSet()), pair) { id ->
+        val rows = SyncRowIndex().project(store.currentInStates(OrderState.entries.toSet()), pair, { _, _, _ -> true }) { id ->
             MediaDetails(MediaSnapshot(id, "v", 7, 0), "uri", "ignored", "image/jpeg", if (id == 1L) 0 else 123, 0)
         }
         val selected = mutableListOf<RetryKey>()
-        val facts = FlowProjection.facts(store, FakeControl(), setOf(7), 2, null, pairingId = pair)
+        val facts = FlowProjection.facts(store, FakeControl(), setOf(7), 2, null, details = rows)
         compose.setContent {
             PPTheme {
-                HomeScreen("PC", backupUiStateOf(facts), {}, syncRows = rows, syncPairingId = pair, onRetryOne = { selected += it })
+                HomeScreen("PC", backupUiStateOf(facts), {}, syncRows = facts.details, syncPairingId = pair, onRetryOne = { selected += it })
             }
         }
         compose.onNodeWithText("1 项备份失败").performScrollTo().performClick()

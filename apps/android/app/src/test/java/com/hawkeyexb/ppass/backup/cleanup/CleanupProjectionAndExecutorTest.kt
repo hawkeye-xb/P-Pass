@@ -41,7 +41,7 @@ class CleanupProjectionAndExecutorTest {
 
     @Test fun confirmedAtAndEmptyDetailsNeverBypassMissingFileCheck() = runTest {
         val row = order(1).copy(confirmedAt = now)
-        val details = com.hawkeyexb.ppass.backup.flow.syncRows(listOf(row), "pair") { error("confirmed") }
+        val details = com.hawkeyexb.ppass.backup.flow.SyncRowIndex().project(listOf(row), "pair", { _, _, _ -> true }) { error("confirmed") }
         assertTrue(details.isEmpty())
         val pool = buildCleanupLocalPool(nowMs = now, scopeBucketIds = setOf(10L), orders = listOf(row),
             orderMedia = mapOf(1L to media(1)), savedEntries = emptyMap(), savedMediaByUri = emptyMap())

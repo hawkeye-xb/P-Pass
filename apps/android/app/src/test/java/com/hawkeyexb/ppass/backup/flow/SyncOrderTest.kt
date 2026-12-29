@@ -6,6 +6,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SyncOrderTest {
+    @Test fun summaryAndDetailsRejectEditedForeignAndOutOfScopeBeforeRescan() = runTest {
+        val rig = Rig(this)
+        try {
+            val edited = rig.photo(1, 1)
+            rig.order(edited, OrderState.FAILED)
+            rig.media.put(edited.copy(modified = 999))
+            rig.order(rig.photo(2, 2, bucketId = 10), OrderState.FAILED)
+            val foreign = rig.photo(3, 3)
+            rig.store.insert(NewOrder(3, foreign.snapshot.sourceVersion, 7, null, OrderState.PENDING, "old"))
+            val details = rig.engine.syncDetails()
+            val facts = FlowProjection.facts(rig.store, rig.control, setOf(7L), 2L, null, details = details)
+            assertTrue(details.isEmpty())
+            assertEquals(details.count { it.failure != null }.toLong(), facts.failed)
+            assertEquals(details.size.toLong(), facts.unfinished)
+            assertFalse(backupUiStateOf(facts) is com.hawkeyexb.ppass.ui.BackupUiState.Trouble)
+        } finally { rig.close() }
+    }
+
+    @Test fun unchangedOrdersReuseMetadataUntilMediaInvalidation() = runTest {
+        val rig = Rig(this)
+        try {
+            val index = SyncRowIndex()
+            val photo = rig.photo(1, 1)
+            rig.order(photo, OrderState.FAILED)
+            var reads = 0
+            fun rows() = index.project(rig.store.currentInStates(setOf(OrderState.FAILED)), "e1", { _, _, _ -> true }) {
+                reads++
+                rig.media.lookup(it)
+            }
+            repeat(10) { assertEquals(1, rows().size) }
+            assertEquals(1, reads)
+            rig.order(rig.photo(2, 2), OrderState.FAILED)
+            assertEquals(2, rows().size)
+            assertEquals(2, reads)
+            rig.media.put(photo.copy(modified = 999))
+            index.invalidate()
+            repeat(10) { assertEquals(listOf(2L), rows().map { it.key.mediaId }) }
+            assertEquals(4, reads)
+        } finally { rig.close() }
+    }
+
     @Test fun fullProgressIsNotAReceiptAndFailureIsSanitized() = runTest {
         val rig = Rig(this)
         try {

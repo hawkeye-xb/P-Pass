@@ -139,7 +139,6 @@ internal fun HomeScreen(
     syncRows: List<SyncRow>? = null,
     syncCurrent: CurrentItem? = null,
     syncFailed: Long = (state as? BackupUiState.Trouble)?.failed ?: 0,
-    onSyncDetails: (Boolean) -> Unit = {},
     onRetryOne: (RetryKey) -> Unit = {},
     cancelRemainingCount: Long? = null,
     onRequestCancelRemaining: () -> Unit = {},
@@ -547,10 +546,6 @@ internal fun HomeScreen(
             }
         }
         if (detailsOpen && !connection.needsRepair) {
-            androidx.compose.runtime.DisposableEffect(Unit) {
-                onSyncDetails(true)
-                onDispose { onSyncDetails(false) }
-            }
             SyncDetailsDialog(syncRows, syncCurrent, countsReadable, commandPending, onRetryOne) { detailsOpen = false }
         }
 
