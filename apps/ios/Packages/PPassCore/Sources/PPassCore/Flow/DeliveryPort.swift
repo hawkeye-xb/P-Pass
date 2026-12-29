@@ -504,19 +504,22 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             let local = provider.transferStatus(for: served)
             shouldPoll = window.shouldPoll(local, now: clock(), timings: timings)
             let fault: SourceFault?
+            let sent: Int64?
             switch local {
-            case let .aborted(_, source): fault = source
-            case let .inProgress(_, _, sent, _, source):
-                fault = source
-                if let sent, sent > lastBytes {
-                    lastBytes = sent
-                    onProgress(sent)
-                    if sent > 0 {
-                        failures = 0
-                        if call == .reoffer { call = .status }
-                    }
+            case let .aborted(_, source): (fault, sent) = (source, nil)
+            case let .inProgress(_, _, bytes, _, source): (fault, sent) = (source, bytes)
+            case .completed:
+                // 本机已发完可能没有最后一次字节回调；只补进度，不代替桌面回执。
+                (fault, sent) = (nil, fetch.sizeBytes > 0 ? fetch.sizeBytes : nil)
+            default: (fault, sent) = (nil, nil)
+            }
+            if let sent, sent > lastBytes {
+                lastBytes = sent
+                onProgress(sent)
+                if sent > 0 {
+                    failures = 0
+                    if call == .reoffer { call = .status }
                 }
-            default: fault = nil
             }
             sourceFault = window.phase == .awaitingDesktopCommit ? nil : (sourceFault ?? fault)
         }
