@@ -138,6 +138,19 @@ final class WireSemanticsTests: XCTestCase {
         XCTAssertNotEqual(base, try JSONValue.parse(Data(#"{"A":1,"b":null,"c":true,"d":"x"}"#.utf8)), "键名改了必须算漂移")
     }
 
+    func testFolderOfferPreservesPairAndCaptureFields() throws {
+        let body = try RepoFixtures.goldenBody("snapshots__flow_fetch_request_pair_meta")
+        var request = try ProtoJSON.decode(FlowFetchRequest.self, from: body)
+        request.sourceKind = "folder"
+        let encoded = try ProtoJSON.encode(request)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(fields["source_kind"] as? String, "folder")
+        for key in ["source_album", "capture_at_ms", "pair_group_id", "pair_role", "pair_kind", "pair_primary_hash"] {
+            XCTAssertNotNil(fields[key], key)
+        }
+        XCTAssertEqual(try ProtoJSON.decode(FlowFetchRequest.self, from: encoded), request)
+    }
+
     /// 改一个线上字段名，重新编码就不再等于 golden（与「手改 CodingKey 让契约测试变红」是同一件事的自动化版本）。
     func testRenamedWireFieldIsCaughtAgainstTheGolden() throws {
         let body = try RepoFixtures.goldenBody("snapshots__flow_fetch_request")

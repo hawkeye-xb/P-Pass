@@ -17,6 +17,35 @@ final class CompanionOrderStoreTests: XCTestCase {
         try SQLiteOrderStore(directory: tmp.url, logger: logger, clock: clock.function)
     }
 
+    func test2508V4DisplayLedgerKeepsPrimaryAndCompanionWhenAddingV5Cooldown() throws {
+        let old = try newStore()
+        let order = try old.insert(NewOrder(mediaId: "photo", sourceVersion: "1", bucketId: "cam", contentHash: "h",
+                                            state: .transferring, pairingId: "p", fileName: "A.HEIC"))
+        try old.transition(order.id, expected: [.transferring], to: .confirmed, countAttempt: false, contentHash: nil,
+            advance: nil, scanTo: nil, audit: AuditRecord(eventId: "confirm", kind: AuditKinds.itemConfirmed,
+                roundId: nil, occurredAtMs: 123, payload: ["receiptRef": "r"]))
+        let clip = try old.upsertCompanionOrder(NewCompanionOrder(mediaId: "photo", primaryHash: "h", state: .uploading,
+                                                pairingId: "p", origin: .live, fileName: "A.MOV"))
+        try old.transitionCompanionOrder(clip.id, expected: [.uploading], to: .failed, countAttempt: true,
+                                         companionHash: nil, failure: .read)
+        let primary = try XCTUnwrap(old.get(order.id))
+        let failed = try XCTUnwrap(old.companionOrder(clip.id))
+        old.close()
+        let db = try SQLiteDatabase(path: old.path)
+        try db.exec("ALTER TABLE orders DROP COLUMN next_retry_at_ms")
+        try db.exec("ALTER TABLE orders DROP COLUMN change_retries")
+        try db.exec("PRAGMA user_version = 4")
+        db.close()
+        let upgraded = try newStore()
+        XCTAssertEqual(try upgraded.get(order.id), primary)
+        XCTAssertEqual(try upgraded.companionOrder(clip.id), failed)
+        let check = try SQLiteDatabase(path: upgraded.path)
+        var version: Int64 = 0
+        try check.query("PRAGMA user_version") { version = $0.int(0) }
+        XCTAssertEqual(version, 5)
+        check.close()
+    }
+
     func testUpsertIsIdempotentAndPreservesConfirmedOrSkippedStatus() throws {
         let store = try newStore()
         let inserted = try store.upsertCompanionOrder(
@@ -187,7 +216,7 @@ final class CompanionOrderStoreTests: XCTestCase {
         XCTAssertEqual(loaded.origin, .live)
         reopened.close()
 
-        // 模拟更早不认识的 schema（user_version = 2）：打开即整库干净重建到最新 schemaVersion = 4。
+        // 模拟更早不认识的 schema（user_version = 2）：打开即整库干净重建到最新 schemaVersion = 5。
         let legacyDir = TempDir("legacy-v2")
         let legacyPath = legacyDir.file(SQLiteOrderStore.fileName).path
         var rawDb: OpaquePointer?

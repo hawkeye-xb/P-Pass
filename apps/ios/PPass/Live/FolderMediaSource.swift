@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 typealias FolderScope = (selected: Set<String>, known: Set<String>, since: BackupSince)
 typealias FolderScopeProvider = @Sendable () -> FolderScope?
 
-final class FolderMediaSource: MediaSource, FolderSourceIdentifying, @unchecked Sendable {
+final class FolderMediaSource: MediaSource, FolderSourceIdentifying, FolderScanInvalidating, @unchecked Sendable {
     let folderSourceId: String
     static let positionPlaceholder = "folder-v1"
     /// 已授权但尚未随范围保存，重启与心跳均不视为已选来源。
@@ -40,81 +40,61 @@ final class FolderMediaSource: MediaSource, FolderSourceIdentifying, @unchecked 
     }
 
     private func walk(root: FolderRoot, readsCapture: Bool) async throws -> [ScannedFile] {
+        try Task.checkCancellation()
         var scanned: [ScannedFile] = []
         var failed = false
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: root.url, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey, .totalFileAllocatedSizeKey],
-            options: [], errorHandler: { url, error in
-                self.logger.log("folder \(self.sourceId): enumeration failed at \(LogRedact.id(url.lastPathComponent)): \(error.localizedDescription)")
+            options: [], errorHandler: { _, _ in
+                self.logger.log("folder \(self.sourceId): enumeration failed")
                 failed = true
                 return false
             }) else {
             throw FolderSourceError(reason: "enumeration failed")
         }
-        for case let url as URL in enumerator {
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey, .totalFileAllocatedSizeKey])
-            // 跳过 symlink 与 alias（iOS 无 isAliasFileKey，按 Finder bookmark "book" 头判别）
-            if values?.isSymbolicLink == true { continue }
-            if let head = try? FileHandle(forReadingFrom: url) {
-                defer { try? head.close() }
-                let magic = try? head.read(upToCount: 8)
-                if magic?.count == 8, String(decoding: magic!, as: UTF8.self).hasPrefix("book") { continue }
-            }
-            guard values?.isRegularFile == true else { continue }
-            let uti = UTType(filenameExtension: url.pathExtension)
-            guard let uti, uti.conforms(to: .image) || uti.conforms(to: .movie) || uti.conforms(to: .video) else { continue }
-            let relative = url.path.dropFirst(root.url.path.count + 1)
-            let path = try FolderPaths.normalize(String(relative))
-            let modifiedMs = values?.contentModificationDate.map { Int64($0.timeIntervalSince1970 * 1000) }
-            let size = values?.fileSize.map(Int64.init) ?? values?.totalFileAllocatedSize.map(Int64.init)
+        for entry in enumerator {
+            guard let url = entry as? URL else { throw FolderSourceError(reason: "invalid folder entry") }
+            try Task.checkCancellation()
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey, .totalFileAllocatedSizeKey])
+            // URL 枚举器本身不下降到符号链接；在非目录上 skipDescendants 会误跳下一棵子树。
+            guard values.isSymbolicLink != true else { continue }
+            guard let regular = values.isRegularFile else { throw FolderSourceError(reason: "unknown file type") }
+            guard regular, let uti = UTType(filenameExtension: url.pathExtension),
+                  uti.conforms(to: .image) || uti.conforms(to: .movie) || uti.conforms(to: .video) else { continue }
+            let path = try FolderPaths.relative(root: root.url, item: url)
+            if try FolderPaths.isAlias(url) { continue }
+            let modifiedMs = values.contentModificationDate.map { Int64($0.timeIntervalSince1970 * 1000) }
+            let size = values.fileSize.map(Int64.init) ?? values.totalFileAllocatedSize.map(Int64.init)
             let capturedMs = readsCapture ? await Self.capturedAtMs(url: url, uti: uti) : nil
             scanned.append(ScannedFile(relativePath: path, modifiedAtMs: modifiedMs,
                                        capturedAtMs: Self.effectiveCapturedAtMs(capturedAtMs: capturedMs, modifiedAtMs: modifiedMs), sizeBytes: size))
         }
         // 中途枚举失败不可用于缺席判定
         guard !failed else { throw FolderSourceError(reason: "enumeration failed mid-way") }
+        try Task.checkCancellation()
         return scanned
     }
 
-    private func enumerate(root: FolderRoot, readsCapture: Bool = true) async throws -> (files: [ScannedFile], missing: Set<String>) {
-        var scanned = try await walk(root: root, readsCapture: readsCapture)
-        scanned.sort { $0.relativePath.utf8.lexicographicallyPrecedes($1.relativePath.utf8) }
-        let missing = try registry.reconcile(sourceId: sourceId, observedPaths: scanned.map(\.relativePath))
-        return (scanned, missing)
+    /// 只有走完枚举、持久化成功且未取消的批次，才有资格用于分页或缺席判断。
+    private struct SealedEnumeration {
+        let files: [ScannedFile]
+        let ids: [String]
     }
 
-    private func scan() async throws -> (paths: [String], missing: Set<String>, versions: [String: String], captures: [String: Int64]) {
-        guard let record = registry.record(id: sourceId) else {
-            throw SourceUnavailable(reason: "folder source \(sourceId) not registered")
-        }
-        let root: FolderRoot
+    private func enumerate(readsCapture: Bool) async throws -> SealedEnumeration {
+        guard let record = registry.record(id: sourceId) else { throw SourceUnavailable(reason: "folder not registered") }
         do {
-            root = try FolderBookmarks.resolve(record, registry: registry, logger: logger)
-        } catch let e as FolderSourceError {
-            logger.log("folder \(sourceId): source unavailable (\(e.reason))")
-            throw SourceUnavailable(reason: e.reason)
-        }
-        return try await FolderBookmarks.withScope(root.url) { _ in
-            let scanned: [ScannedFile]
-            let missing: Set<String>
-            do {
-                (scanned, missing) = try await self.enumerate(root: root)
-            } catch let e as FolderSourceError {
-                throw SourceUnavailable(reason: e.reason)
+            let root = try FolderBookmarks.resolve(record, registry: registry, logger: logger)
+            return try await FolderBookmarks.withScope(root.url) { _ in
+                let files = try await self.walk(root: root, readsCapture: readsCapture)
+                let mapping = try self.registry.mapEnumeration(sourceId: self.sourceId, observedPaths: files.map(\.relativePath))
+                try Task.checkCancellation()
+                self.logger.log("folder \(sourceId): scan ok items=\(files.count) missing=\(mapping.missing.count)")
+                return SealedEnumeration(files: files, ids: mapping.ids)
             }
-            var versions: [String: String] = [:]
-            var captures: [String: Int64] = [:]
-            for file in scanned {
-                let opaque = self.registry.opaqueId(sourceId: self.sourceId, relativePath: file.relativePath)
-                // 元数据不全置空串按疑似变化重读，避免伪装成未变化
-                versions[opaque] = FolderMediaSource.sourceVersion(modifiedAtMs: file.modifiedAtMs, sizeBytes: file.sizeBytes)
-                if let captured = file.capturedAtMs { captures[opaque] = captured }
-            }
-            let paths = scanned.map(\.relativePath)
-            self.logger.log("folder \(sourceId): scan ok items=\(paths.count) missing=\(missing.count)")
-            return (paths, missing, versions, captures)
-        }
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw SourceUnavailable(reason: (error as? FolderSourceError)?.reason ?? "folder read failed") }
     }
 
     static func sourceVersion(modifiedAtMs: Int64?, sizeBytes: Int64?) -> String {
@@ -140,26 +120,64 @@ final class FolderMediaSource: MediaSource, FolderSourceIdentifying, @unchecked 
 
     // MARK: MediaSource
 
-    /// 必须先按 mediaId 字节序全局排序再分页，避免与游标顺序不一致导致跳过文件。
-    func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
-        let sourceBucket = Self.bucketId(sourceId: sourceId)
-        let scope = scopeProvider()
-        guard isSourceSelected(sourceBucket, scope: scope) else { return [] }
-        let scan = try await self.scan()
-        let all: [(id: String, opaque: String)] = scan.paths.map {
-            let opaque = registry.opaqueId(sourceId: sourceId, relativePath: $0)
-            return (mediaId(opaqueId: opaque), opaque)
-        }.sorted { MediaOrder.precedes($0.id, $1.id) }
-        var out: [MediaSnapshot] = []
-        for entry in all {
-            if let after, !MediaOrder.precedes(after, entry.id) { continue }
-            let captured = scan.captures[entry.opaque]
-            if let scope, !ScopeKey.inTime(capturedAtMs: captured, since: scope.since) { continue }
-            let bucket = ScopeKey.encode(albums: [sourceBucket], capturedAtMs: captured)
-            out.append(MediaSnapshot(mediaId: entry.id, sourceVersion: scan.versions[entry.opaque] ?? "", bucketId: bucket))
-            if out.count >= limit { break }
+    private struct RoundSnapshot {
+        let rows: [MediaSnapshot]
+
+        func page(after: String?, limit: Int) -> [MediaSnapshot] {
+            var low = 0, high = rows.count
+            if let after {
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if MediaOrder.precedes(after, rows[mid].mediaId) { high = mid } else { low = mid + 1 }
+                }
+            }
+            return Array(rows[low...].prefix(limit))
         }
-        return out
+    }
+
+    private let roundLock = NSLock()
+    private var generation = UUID()
+    private var snapshot: RoundSnapshot?
+
+    func discardFolderScan() {
+        roundLock.withLock { generation = UUID(); snapshot = nil }
+    }
+
+    /// 合并时上层可能只消费一条甚至零条；不能因某个子页不足 limit 就提前释放。
+    func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
+        let bucket = Self.bucketId(sourceId: sourceId)
+        let scope = scopeProvider()
+        guard isSourceSelected(bucket, scope: scope) else { discardFolderScan(); return [] }
+        let (token, prior) = roundLock.withLock {
+            if after == nil { generation = UUID(); snapshot = nil }
+            return (generation, snapshot)
+        }
+        do {
+            try Task.checkCancellation()
+            if let prior { return prior.page(after: after, limit: limit) }
+            let sealed = try await enumerate(readsCapture: true)
+            var rows: [MediaSnapshot] = []
+            for (file, opaque) in zip(sealed.files, sealed.ids) {
+                let captured = file.capturedAtMs
+                if let scope, !ScopeKey.inTime(capturedAtMs: captured, since: scope.since) { continue }
+                rows.append(MediaSnapshot(mediaId: mediaId(opaqueId: opaque),
+                                          sourceVersion: Self.sourceVersion(modifiedAtMs: file.modifiedAtMs, sizeBytes: file.sizeBytes),
+                                          bucketId: ScopeKey.encode(albums: [bucket], capturedAtMs: captured)))
+            }
+            rows.sort { MediaOrder.precedes($0.mediaId, $1.mediaId) }
+            try Task.checkCancellation()
+            let round = try roundLock.withLock {
+                guard generation == token else { throw CancellationError() }
+                if let snapshot { return snapshot }
+                let sealed = RoundSnapshot(rows: rows)
+                snapshot = sealed
+                return sealed
+            }
+            return round.page(after: after, limit: limit)
+        } catch {
+            roundLock.withLock { if generation == token { generation = UUID(); snapshot = nil } }
+            throw error
+        }
     }
 
     /// 热路径轻量计数（跳过建映射、写对账与排序；时间档为 `.all` 时跳过 EXIF/AVAsset 解析）。
@@ -209,17 +227,16 @@ final class FolderMediaSource: MediaSource, FolderSourceIdentifying, @unchecked 
             throw SourceUnavailable(reason: e.reason)
         }
         return try await FolderBookmarks.withScope(root.url) { _ in
-            // 根不可达 = 授权失效口径（抛 SourceUnavailable）；根在、文件不在 = nil（源缺失）。
-            var rootIsDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: root.url.path, isDirectory: &rootIsDir), rootIsDir.boolValue else {
-                throw SourceUnavailable(reason: "root not accessible")
-            }
-            let url = root.url.appendingPathComponent(path)
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil as MediaDetails? }
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let modifiedMs = values?.contentModificationDate.map { Int64($0.timeIntervalSince1970 * 1000) }
-            let size = values?.fileSize.map(Int64.init)
+            guard let url = try FolderPaths.checkedFile(root: root.url, relativePath: path) else { return nil as MediaDetails? }
+            let handle: FileHandle
+            do { handle = try FileHandle(forReadingFrom: url) }
+            catch { throw SourceUnavailable(reason: "folder file open failed") }
+            defer { try? handle.close() }
+            let identity = try FolderPaths.identity(of: handle)
+            // 与枚举时 URLResourceValues 的 Date 精度一致，不把浮点舍入当成新版本。
+            let modified = Date(timeIntervalSince1970: Double(identity.mtimeSeconds) + Double(identity.mtimeNanoseconds) / 1e9)
+            let modifiedMs = Int64(modified.timeIntervalSince1970 * 1000)
+            let size = identity.size
             let uti = UTType(filenameExtension: url.pathExtension)
             let mime = uti?.preferredMIMEType ?? "application/octet-stream"
             let capturedMs = await Self.capturedAtMs(url: url, uti: uti)
@@ -227,7 +244,7 @@ final class FolderMediaSource: MediaSource, FolderSourceIdentifying, @unchecked 
             let bucket = ScopeKey.encode(albums: [Self.bucketId(sourceId: sourceId)], capturedAtMs: effective)
             return MediaDetails(
                 snapshot: MediaSnapshot(mediaId: mediaId, sourceVersion: Self.sourceVersion(modifiedAtMs: modifiedMs, sizeBytes: size), bucketId: bucket),
-                fileName: (path as NSString).lastPathComponent, mimeType: mime, sizeBytes: size ?? 0, captureAtMs: effective ?? 0)
+                fileName: (path as NSString).lastPathComponent, mimeType: mime, sizeBytes: size, captureAtMs: effective ?? 0, folderIdentity: identity)
         }
     }
 
@@ -239,25 +256,16 @@ final class FolderMediaSource: MediaSource, FolderSourceIdentifying, @unchecked 
             // 已取消的来源不参与缺席判定，不阻塞其他来源也不误报源缺失
             return Set(mediaIds)
         }
-        guard let record = registry.record(id: sourceId) else { return nil }
-        let root: FolderRoot
+        let token = roundLock.withLock { generation }
         do {
-            root = try FolderBookmarks.resolve(record, registry: registry, logger: logger)
-        } catch let e as FolderSourceError {
-            logger.log("folder \(sourceId): presence unknown (\(e.reason))")
-            return nil
-        }
-        do {
-            return try await FolderBookmarks.withScope(root.url) { _ in
-                let (files, _): ([ScannedFile], Set<String>) = try await self.enumerate(root: root, readsCapture: false)
-                let presentOpaque = Set(files.map { self.registry.opaqueId(sourceId: self.sourceId, relativePath: $0.relativePath) })
-                return Set(mediaIds.filter { id in
-                    guard let opaque = Self.opaqueId(of: id, sourceId: self.sourceId) else { return false }
-                    return presentOpaque.contains(opaque)
-                })
-            }
+            let sealed = try await enumerate(readsCapture: false)
+            let present = Set(sealed.ids.map { mediaId(opaqueId: $0) })
+            try Task.checkCancellation()
+            guard roundLock.withLock({ generation == token }) else { return nil }
+            return present.intersection(mediaIds)
         } catch {
-            self.logger.log("folder \(self.sourceId): presence unknown (\(error.localizedDescription))")
+            discardFolderScan()
+            logger.log("folder \(sourceId): presence unknown")
             return nil
         }
     }

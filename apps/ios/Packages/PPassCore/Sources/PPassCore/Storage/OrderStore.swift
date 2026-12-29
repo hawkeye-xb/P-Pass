@@ -7,6 +7,9 @@ public protocol OrderStore: AnyObject, Sendable, OrderCountReading {
     /// 插入一行，返回完整行。[advance] / [scanTo] / [audit] 与插入同一事务。
     @discardableResult
     func insert(_ order: NewOrder, advance: DiscoveryPosition?, scanTo: String?, audit: AuditRecord?) throws -> Order
+    func readyOrders(_ states: Set<OrderState>, afterId: Int64, limit: Int, now: Int64) throws -> [Order]
+    func deferImport(_ order: Order, version: String, rejected: Bool, advance: DiscoveryPosition?, scanTo: String?, audit: AuditRecord?) throws -> Bool
+    func refreshSource(_ order: Order, snapshot: MediaSnapshot) throws -> Bool
     func get(_ id: Int64) throws -> Order?
     /// 该 media_id 当前的那一行（id 最大）。
     func currentForMedia(_ mediaId: String) throws -> Order?
@@ -197,7 +200,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     /// v4（#2307）：为 `companion_orders` 增加 `origin` 列（区分 `live` 新拍增量 vs `backfill` 存量老图；v3→v4 原地迁移保留 `orders` / `companion_orders` / `sqlite_sequence`）。
     /// v3（#2264）：新增 `companion_orders` 表跟踪 Live Photo 配对 MOV 补传状态（iOS 无对外用户，直接删表重建不搬旧数据）。
     /// v2（#1117）：订单列 `pairing_epoch` 改名 `pairing_id`。v1：iOS 首版 schema。
-    static let schemaVersion: Int64 = 4
+    // v5：订单变化冷却与独立重试次数。
+    static let schemaVersion: Int64 = 5
 
     private let db: SQLiteDatabase
     private let lock = NSRecursiveLock()
@@ -212,7 +216,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     private static let openRoundKey = "open_round_id"
     private static let auditOncePrefix = "audit_once:"
 
-    private static let columns = "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, file_name, last_error, confirmed_at"
+    private static let columns = "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, file_name, last_error, confirmed_at, next_retry_at_ms, change_retries"
     private static let companionColumns = "id, media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, origin, file_name, last_error, confirmed_at"
     private static let isCurrent = "o.id = (SELECT MAX(id) FROM orders WHERE media_id = o.media_id)"
     private static let allStates = OrderState.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")
@@ -235,7 +239,9 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             pairing_id   TEXT    NOT NULL,
             created_at_ms   INTEGER NOT NULL,
             updated_at_ms   INTEGER NOT NULL,
-            source_missing  INTEGER NOT NULL DEFAULT 0
+            source_missing  INTEGER NOT NULL DEFAULT 0,
+            next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
+            change_retries INTEGER NOT NULL DEFAULT 0
         )
         """,
         "CREATE INDEX IF NOT EXISTS orders_media_id ON orders (media_id, id)",
@@ -320,10 +326,12 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         try db.query("PRAGMA user_version") { version = $0.int(0) }
         try db.exec("PRAGMA journal_mode=WAL")
         try db.exec("PRAGMA foreign_keys=OFF")
-        if version == 3 {
-            // v3 → v4 原地迁移：补齐 companion_orders.origin 与索引，完整保留 orders / companion_orders / sqlite_sequence。
+        if version == 3 || version == 4 {
+            // 沿用 v3/v4 → v5：只补冷却、origin 与索引，保留订单及序号。
             try db.exec("BEGIN IMMEDIATE")
             do {
+                try db.exec("ALTER TABLE orders ADD COLUMN next_retry_at_ms INTEGER NOT NULL DEFAULT 0")
+                try db.exec("ALTER TABLE orders ADD COLUMN change_retries INTEGER NOT NULL DEFAULT 0")
                 var hasOrigin = false
                 try db.query("PRAGMA table_info(companion_orders)") {
                     if $0.text(1) == "origin" { hasOrigin = true }
@@ -402,7 +410,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             state: OrderState(rawValue: r.text(5)) ?? .failed, attempts: Int(r.int(6)), pairingId: r.text(7),
             createdAtMs: r.int(8), updatedAtMs: r.int(9), sourceMissing: r.int(10) != 0,
             fileName: r.optText(11), lastError: r.optText(12).flatMap(SyncFailure.init(rawValue:)),
-            confirmedAt: r.isNull(13) ? nil : r.int(13)
+            confirmedAt: r.isNull(13) ? nil : r.int(13),
+            nextRetryAtMs: r.int(14), changeRetries: Int(r.int(15))
         )
     }
 
@@ -525,13 +534,60 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     }
 
     public func currentInStates(_ states: Set<OrderState>, afterId: Int64, limit: Int) throws -> [Order] {
+        try readyOrders(states, afterId: afterId, limit: limit, now: .max)
+    }
+
+    public func readyOrders(_ states: Set<OrderState>, afterId: Int64, limit: Int, now: Int64) throws -> [Order] {
         guard !states.isEmpty, limit > 0 else { return [] }
         let list = states.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let lim = limit == Int.max ? -1 : limit
         return try orders(
-            "SELECT \(Self.columns) FROM orders o WHERE o.state IN (\(list)) AND o.id > ? AND \(Self.isCurrent) ORDER BY o.id ASC LIMIT \(lim)",
-            [.int(afterId)]
+            "SELECT \(Self.columns) FROM orders o WHERE o.state IN (\(list)) AND o.id > ? AND next_retry_at_ms <= ? AND \(Self.isCurrent) ORDER BY o.id ASC LIMIT \(lim)",
+            [.int(afterId), .int(now)]
         )
+    }
+
+    public func countWaitingForStability() throws -> Int64 {
+        try scalar("SELECT COUNT(*) FROM orders o WHERE state = 'FAILED' AND change_retries >= ? AND \(Self.isCurrent)",
+                   [.int(Int64(OrderStoreLimits.maxChangeRetries))])
+    }
+
+    public func refreshSource(_ order: Order, snapshot: MediaSnapshot) throws -> Bool {
+        try inTransaction {
+            try db.run("UPDATE orders SET source_version = ?, bucket_id = ? WHERE id = ? AND state = ? AND source_version = ?",
+                       [.text(snapshot.sourceVersion), .text(snapshot.bucketId), .int(order.id), .text(order.state.rawValue), .text(order.sourceVersion)]) == 1
+        }
+    }
+
+    // 只由用户重试解除确定性拒绝/变化上限。普通变化不消耗失败预算。
+    public func deferImport(_ order: Order, version: String, rejected: Bool, advance: DiscoveryPosition?, scanTo: String?, audit: AuditRecord?) throws -> Bool {
+        let count = rejected ? 0 : order.changeRetries + 1
+        let attention = rejected || count >= OrderStoreLimits.maxChangeRetries
+        let now = clock()
+        let retry = attention ? Int64.max : now + OrderStoreLimits.changeDelayMs(count)
+        let failure: SyncFailure? = attention ? (rejected ? .read : .waitingForStability) : nil
+        return try inTransaction {
+            let changed = try db.run("""
+                UPDATE orders SET state = ?, source_version = ?, updated_at_ms = ?, next_retry_at_ms = ?,
+                    change_retries = ?, attempts = attempts + ?, last_error = ?, confirmed_at = NULL
+                WHERE id = ? AND state = ? AND change_retries = ?
+                """, [.text(attention ? "FAILED" : "PENDING"), .text(version), .int(now), .int(retry),
+                      .int(Int64(count)), .int(rejected ? 1 : 0), .optText(failure?.rawValue),
+                      .int(order.id), .text(order.state.rawValue), .int(Int64(order.changeRetries))])
+            guard changed == 1 else { return false }
+            if order.contentHash != nil {
+                // 已发票的序号与旧 hash 绑定，取消后不能用同一序号提交新的内容。
+                try db.run("""
+                    INSERT INTO orders (media_id, source_version, bucket_id, state, attempts, pairing_id, created_at_ms, updated_at_ms, next_retry_at_ms, change_retries, file_name, last_error)
+                    SELECT media_id, source_version, bucket_id, state, attempts, pairing_id, updated_at_ms, updated_at_ms, next_retry_at_ms, change_retries, file_name, last_error
+                    FROM orders WHERE id = ?
+                    """, [.int(order.id)])
+            }
+            try writeAdvance(advance)
+            try writeScanTo(scanTo)
+            try writeAudit(audit)
+            return true
+        }
     }
 
     public func confirmedWithHashAfter(_ afterId: Int64, limit: Int) throws -> [Order] {
@@ -551,6 +607,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         if to == .confirmed, let audit, audit.kind == AuditKinds.itemConfirmed, audit.payload["receiptRef"] != nil {
             args.append(.int(audit.occurredAtMs))
         } else { args.append(.null) }
+        if to.isSettled { sql += ", change_retries = 0, next_retry_at_ms = 0" }
         if countAttempt { sql += ", attempts = attempts + 1" }
         if let contentHash {
             sql += ", content_hash = IFNULL(content_hash, ?)"
@@ -714,7 +771,8 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
                     """, args + [.int(clip), .text(id.pairingId)])
             } else {
                 changed = try db.run("""
-                    UPDATE orders SET state = 'PENDING', last_error = NULL, updated_at_ms = ?
+                    UPDATE orders SET state = 'PENDING', last_error = NULL, updated_at_ms = ?1,
+                        next_retry_at_ms = CASE WHEN change_retries > 0 THEN ?1 ELSE 0 END, change_retries = 0
                     WHERE id IN (SELECT o.id FROM orders o WHERE \(primary)) AND state = 'FAILED'
                     """, args)
             }
@@ -726,7 +784,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     public func retryFailed(audit: AuditRecord?) throws -> Int {
         try inTransaction {
             let n = try db.run(
-                "UPDATE orders SET state = 'PENDING', last_error = NULL, updated_at_ms = ? WHERE state = 'FAILED' AND id = (SELECT MAX(id) FROM orders o2 WHERE o2.media_id = orders.media_id)",
+                "UPDATE orders SET state = 'PENDING', last_error = NULL, next_retry_at_ms = CASE WHEN change_retries > 0 THEN ?1 ELSE 0 END, change_retries = 0, updated_at_ms = ?1 WHERE state = 'FAILED' AND id = (SELECT MAX(id) FROM orders o2 WHERE o2.media_id = orders.media_id)",
                 [.int(clock())]
             )
             try writeAudit(audit)

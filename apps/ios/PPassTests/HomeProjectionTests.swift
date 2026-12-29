@@ -57,6 +57,7 @@ final class HomeProjectionTests: XCTestCase {
         XCTAssertEqual(L.s("sync_details"), "未完成与失败")
         XCTAssertEqual(L.s("sync_release_note"), "释放空间前仍需检查电脑上的文件。")
         XCTAssertEqual(SyncRow.reason(.read), "无法读取文件")
+        XCTAssertEqual(SyncRow.reason(.waitingForStability), "文件仍在变动，请等写入完成后重试。")
         XCTAssertEqual(SyncRow.reason(nil), "备份失败，原因未知")
         XCTAssertEqual(SyncRow.size(nil), "大小未知")
     }
@@ -72,6 +73,28 @@ final class HomeProjectionTests: XCTestCase {
             XCTAssertEqual(row.status, "有备份来源暂时访问不了，恢复访问后继续备份。")
             XCTAssertFalse(row.canRetry)
         }
+    }
+
+    func testStabilityWarningReplacesGenericFailureOnlyForChangingFiles() {
+        let counts = OrderCounts(byState: [.failed: 1], confirmed: 0, lastSuccessAt: 0,
+                                 missingSourceUnacknowledged: 0, missingSourceAcknowledged: 0, waitingForStability: 1)
+        let facts = FlowFacts().applying(counts: .success(counts))
+        XCTAssertEqual(facts.troubleTextKey, "state_waiting_for_stability")
+        XCTAssertEqual(FlowFacts(failed: 1).troubleTextKey, "state_trouble")
+    }
+
+    func testMixedFailuresKeepGenericTroubleMessage() {
+        L.apply(.zh)
+        defer { L.reset() }
+        let changing = FlowFacts(failed: 2, waitingForStability: 2)
+        let mixed = FlowFacts(failed: 2, waitingForStability: 1)
+        XCTAssertEqual(P.backupUiState(changing, noAlbums: false), .trouble("文件仍在变动，请等写入完成后重试。"))
+        XCTAssertEqual(P.backupUiState(mixed, noAlbums: false), .trouble("2 项备份失败"))
+        let counts = OrderCounts(byState: [.failed: 2], confirmed: 0, lastSuccessAt: 0,
+                                 missingSourceUnacknowledged: 0, missingSourceAcknowledged: 0, waitingForStability: 1)
+        XCTAssertEqual(FlowFacts().applying(counts: .success(counts)).troubleTextKey, "state_trouble")
+        XCTAssertEqual(FlowFacts(failed: 2, waitingForStability: 2).troubleTextKey, "state_waiting_for_stability")
+        XCTAssertEqual(FlowFacts().troubleTextKey, "state_trouble")
     }
 
     // MARK: BackupStatusTest

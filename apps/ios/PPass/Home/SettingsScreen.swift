@@ -50,7 +50,7 @@ struct SettingsScreen: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 if app.facts.failed > 0 {
-                                    Text(L.f("sync_failed_count", app.facts.failed))
+                                    Text(app.facts.failureSummary)
                                         .font(PPFont.cardTitle).foregroundStyle(PPColor.act)
                                 }
                                 Text(L.s("sync_details")).font(PPFont.cardBody)

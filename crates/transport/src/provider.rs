@@ -15,7 +15,7 @@
 //! waiting on the same stuck one until the process restarts. The store, held
 //! imports and the dispatch slot are not touched by the replacement.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -2301,6 +2301,8 @@ pub struct MediaImport {
 /// #2476: errors returned by [`BlobsProvider::import_media_with_epoch`].
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
+    #[error("reference rejected: {0:?}")]
+    ReferenceRejected(ImportFallback),
     /// The caller's `expected_epoch` no longer matches `ImportsTable::revoke_epoch`.
     #[error("import epoch revoked (expected {expected}, current {current})")]
     RevokedEpoch { expected: u64, current: u64 },
@@ -2308,21 +2310,30 @@ pub enum ImportError {
     Transport(#[from] TransportError),
 }
 
-/// A referenced original that no longer matches what was imported. Serving it
-/// fails (iroh-blobs validates every leaf before sending), so the caller must
-/// treat the item as a source change, not a path or peer failure.
+/// A referenced original could not be verified. Only confirmed absence may
+/// be treated as deletion; access failures must leave the item retryable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceFault {
-    /// The path no longer resolves (deleted, moved, permission revoked).
+    /// The original was deleted or moved.
     Missing,
+    /// Permission, device or other I/O error while checking the original.
+    Unavailable,
     /// Still there, but size / mtime / file identity differ from the import.
     Changed,
 }
 
 impl SourceFault {
+    fn from_metadata_error(error: &std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::Missing,
+            _ => Self::Unavailable,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             SourceFault::Missing => "missing",
+            SourceFault::Unavailable => "unavailable",
             SourceFault::Changed => "changed",
         }
     }
@@ -2367,7 +2378,7 @@ impl SourceWatch {
 
     fn check(&self) -> Option<SourceFault> {
         match std::fs::metadata(&self.path) {
-            Err(_) => Some(SourceFault::Missing),
+            Err(error) => Some(SourceFault::from_metadata_error(&error)),
             Ok(meta) => (meta.len() != self.len
                 || meta.modified().ok() != self.modified
                 || file_id(&meta) != self.file_id)
@@ -2446,7 +2457,7 @@ struct HeldImport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StoredAs {
     Owned,
-    External(BTreeSet<PathBuf>),
+    External { path: PathBuf, len: u64 },
 }
 
 type Fallback = (ImportFallback, Option<String>);
@@ -2546,7 +2557,7 @@ impl BlobsProvider {
     /// #413 §3 / #2476: import one original fenced by [expected_epoch],
     /// referencing it in place when [data_path] provably names the same file
     /// as [source] (the opened descriptor), and copying from [source]
-    /// otherwise. Enforces three epoch checkpoints:
+    /// otherwise unless `reference_only` permits only inline data. Enforces three epoch checkpoints:
     /// 1. Before waiting on `import_lock` (and FFI checks before open/dup);
     /// 2. Immediately after acquiring `import_lock` (also allocating a unique `import_id`);
     /// 3. Right before inserting into `self.imports` (dropping `TempTag` outside the lock on mismatch).
@@ -2555,6 +2566,7 @@ impl BlobsProvider {
         data_path: Option<&Path>,
         source: File,
         expected_epoch: u64,
+        reference_only: bool,
     ) -> std::result::Result<MediaImport, ImportError> {
         // Gate 1: reject stale callers before queuing on `import_lock`.
         self.check_revoke_epoch(expected_epoch)?;
@@ -2576,8 +2588,13 @@ impl BlobsProvider {
         if let Some(hook) = self.test_hooks.import_after_gate2() {
             hook();
         }
-        self.runtime
-            .block_on(self.import_media_async(data_path, source, import_id, expected_epoch))
+        self.runtime.block_on(self.import_media_async(
+            data_path,
+            source,
+            import_id,
+            expected_epoch,
+            reference_only,
+        ))
     }
 
     /// Legacy test convenience wrapper using the current revoke epoch.
@@ -2585,11 +2602,14 @@ impl BlobsProvider {
     /// via [`Self::import_media_with_epoch`].
     pub fn import_media(&self, data_path: Option<&Path>, source: File) -> Result<MediaImport> {
         let expected_epoch = self.current_revoke_epoch();
-        self.import_media_with_epoch(data_path, source, expected_epoch)
+        self.import_media_with_epoch(data_path, source, expected_epoch, false)
             .map_err(|error| match error {
                 ImportError::RevokedEpoch { expected, current } => TransportError::Io(format!(
                     "import epoch revoked (expected {expected}, current {current})"
                 )),
+                ImportError::ReferenceRejected(reason) => {
+                    TransportError::Io(reason.as_str().to_owned())
+                }
                 ImportError::Transport(err) => err,
             })
     }
@@ -2600,6 +2620,7 @@ impl BlobsProvider {
         mut source: File,
         import_id: u64,
         expected_epoch: u64,
+        reference_only: bool,
     ) -> std::result::Result<MediaImport, ImportError> {
         let fd_meta = source.metadata().map_err(|error| {
             TransportError::Io(format!("stat Android source descriptor: {error}"))
@@ -2608,9 +2629,21 @@ impl BlobsProvider {
             None => Err((ImportFallback::NoPath, None)),
             Some(path) => reference_plan(path, &fd_meta, &mut source),
         };
+        self.import_with_plan(plan, source, import_id, expected_epoch, reference_only)
+            .await
+    }
+
+    async fn import_with_plan(
+        &self,
+        plan: std::result::Result<SourceWatch, Fallback>,
+        source: File,
+        import_id: u64,
+        expected_epoch: u64,
+        reference_only: bool,
+    ) -> std::result::Result<MediaImport, ImportError> {
         let (fallback, keep) = match plan {
             Ok(watch) => match self
-                .import_by_reference(watch, import_id, expected_epoch)
+                .import_by_reference(watch, import_id, expected_epoch, reference_only)
                 .await
             {
                 Ok(done) => return Ok(done),
@@ -2619,6 +2652,10 @@ impl BlobsProvider {
             },
             Err(fallback) => (fallback, None),
         };
+        if reference_only && fallback.0 != ImportFallback::Small {
+            drop(keep);
+            return Err(ImportError::ReferenceRejected(fallback.0));
+        }
         if fallback.0 == ImportFallback::AlreadyInStore {
             // #1821: the store holds this content from a previous process and
             // this one has no reference to it. Copying would make the transfer
@@ -2629,8 +2666,9 @@ impl BlobsProvider {
                     .to_owned(),
             )));
         }
+        let inline_only = reference_only && fallback.0 == ImportFallback::Small;
         let done = self
-            .import_by_copy(source, fallback, import_id, expected_epoch)
+            .import_by_copy(source, fallback, import_id, expected_epoch, inline_only)
             .await;
         // A reference entry kept alive until its owned copy replaced it.
         drop(keep);
@@ -2675,6 +2713,7 @@ impl BlobsProvider {
         watch: SourceWatch,
         import_id: u64,
         expected_epoch: u64,
+        reference_only: bool,
     ) -> std::result::Result<MediaImport, ReferenceImportErr> {
         let before: HashSet<Hash> = match self.store.blobs().list().hashes().await {
             Ok(hashes) => hashes.into_iter().collect(),
@@ -2688,6 +2727,37 @@ impl BlobsProvider {
                 )))
             }
         };
+        // TryReference merges external paths before returning the hash. A rejected
+        // sorted-first path must not become the backing file of a live reference.
+        // Only a different path with the same size can collide; normally one pass.
+        #[cfg(feature = "mobile-ffi")]
+        if reference_only {
+            let candidates: HashSet<_> = {
+                let stored = self.stored.lock().expect("stored locations lock");
+                before.iter().copied().filter(|hash| matches!(stored.get(hash),
+                    Some(StoredAs::External { path, len }) if *len == watch.len && *path != watch.path
+                )).collect()
+            };
+            if !candidates.is_empty() {
+                let mut hasher = blake3::Hasher::new();
+                let read = File::open(&watch.path)
+                    .and_then(|file| std::io::copy(&mut file.take(watch.len), &mut hasher));
+                let reason = if watch.check().is_some() {
+                    Some(ImportFallback::ChangedDuringImport)
+                } else if !matches!(read, Ok(n) if n == watch.len) {
+                    Some(ImportFallback::ReferenceFailed)
+                } else if candidates.contains(&Hash::from_bytes(*hasher.finalize().as_bytes())) {
+                    Some(ImportFallback::SharedReference)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(ReferenceImportErr::Fallback(((reason, None), None)));
+                }
+            }
+        }
+        #[cfg(not(feature = "mobile-ffi"))]
+        let _ = reference_only;
         let tag = match self
             .store
             .blobs()
@@ -2710,7 +2780,10 @@ impl BlobsProvider {
         let hash = tag.hash();
         {
             let mut stored = self.stored.lock().expect("stored locations lock");
-            let only_this_path = StoredAs::External(BTreeSet::from([watch.path.clone()]));
+            let only_this_path = StoredAs::External {
+                path: watch.path.clone(),
+                len: watch.len,
+            };
             let safe = !before.contains(&hash)
                 || matches!(stored.get(&hash), Some(StoredAs::Owned))
                 || stored.get(&hash) == Some(&only_this_path);
@@ -2762,24 +2835,37 @@ impl BlobsProvider {
         fallback: Fallback,
         import_id: u64,
         expected_epoch: u64,
+        inline_only: bool,
     ) -> std::result::Result<MediaImport, ImportError> {
         // The reference check may have read the head; a pipe cannot seek and
         // was never read.
         let _ = source.seek(SeekFrom::Start(0));
-        let stream = tokio_util::io::ReaderStream::with_capacity(
-            tokio::fs::File::from_std(source),
-            COPY_READ_BUFFER,
-        );
-        let tag = self
-            .store
-            .blobs()
-            .add_stream(stream)
-            .await
-            .temp_tag()
-            .await
-            .map_err(|error| {
-                TransportError::Io(format!("copy Android source descriptor: {error}"))
-            })?;
+        let blobs = self.store.blobs();
+        let add = if inline_only {
+            // A recording can grow past the inline threshold after stat. Never
+            // feed an unbounded stream to the store, even for an inline plan.
+            let mut bytes = Vec::new();
+            source
+                .take(INLINE_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| ImportError::ReferenceRejected(ImportFallback::ReferenceFailed))?;
+            if bytes.len() as u64 > INLINE_MAX_BYTES {
+                return Err(ImportError::ReferenceRejected(
+                    ImportFallback::ChangedDuringImport,
+                ));
+            }
+            blobs.add_bytes(bytes)
+        } else {
+            blobs
+                .add_stream(tokio_util::io::ReaderStream::with_capacity(
+                    tokio::fs::File::from_std(source),
+                    COPY_READ_BUFFER,
+                ))
+                .await
+        };
+        let tag = add.temp_tag().await.map_err(|error| {
+            TransportError::Io(format!("copy Android source descriptor: {error}"))
+        })?;
         let hash = tag.hash();
         let size = match self.store.blobs().status(hash).await {
             Ok(BlobStatus::Complete { size }) => size,
@@ -3084,6 +3170,13 @@ fn reference_plan(
         )
     })?;
     let same = match (file_id(fd_meta), file_id(&path_meta)) {
+        // Same inode but a different version between the two stats: an active
+        // recording must cool down rather than fail as a different source.
+        (Some(fd_id), Some(path_id))
+            if fd_id.ino == path_id.ino && !same_file(&fd_id, &path_id) =>
+        {
+            return Err((ImportFallback::ChangedDuringImport, None));
+        }
         (Some(fd_id), Some(path_id)) => same_file(&fd_id, &path_id),
         _ => false,
     };
@@ -3137,6 +3230,76 @@ mod crash_amnesia_tests {
                 out.push(path);
             }
         }
+    }
+
+    #[test]
+    fn only_enoent_is_missing() {
+        for errno in [libc::EACCES, libc::EPERM, libc::EIO, libc::ENOTDIR] {
+            let fault = SourceFault::from_metadata_error(&std::io::Error::from_raw_os_error(errno));
+            assert_eq!(fault, SourceFault::Unavailable);
+            assert_eq!(fault.as_str(), "unavailable");
+        }
+        assert_eq!(
+            SourceFault::from_metadata_error(&std::io::Error::from_raw_os_error(libc::ENOENT)),
+            SourceFault::Missing
+        );
+    }
+
+    #[test]
+    fn same_inode_append_between_stats_is_changed_not_identity_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing.mov");
+        std::fs::write(&path, vec![7; 65536]).unwrap();
+        let mut fd = File::open(&path).unwrap();
+        let before = fd.metadata().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(65537)
+            .unwrap();
+        let reason = reference_plan(&path, &before, &mut fd).unwrap_err().0;
+        assert_eq!(reason, ImportFallback::ChangedDuringImport);
+    }
+
+    #[test]
+    fn reference_only_rejects_every_non_inline_plan_without_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mov");
+        std::fs::write(&path, vec![7; 2 * 1024 * 1024]).unwrap();
+        let provider = BlobsProvider::new_loopback(dir.path()).unwrap();
+        for reason in [
+            ImportFallback::NoPath,
+            ImportFallback::HeadMismatch,
+            ImportFallback::IdentityMismatch,
+            ImportFallback::ReferenceFailed,
+            ImportFallback::ChangedDuringImport,
+            ImportFallback::AlreadyInStore,
+            ImportFallback::SharedReference,
+            ImportFallback::Small,
+        ] {
+            // Small simulates a file that grew past the inline limit between stat and read.
+            let expected = if reason == ImportFallback::Small {
+                ImportFallback::ChangedDuringImport
+            } else {
+                reason
+            };
+            let result = provider.runtime.block_on(provider.import_with_plan(
+                Err((reason, None)),
+                File::open(&path).unwrap(),
+                1,
+                provider.current_revoke_epoch(),
+                true,
+            ));
+            assert!(
+                matches!(result, Err(ImportError::ReferenceRejected(actual)) if actual == expected),
+                "{result:?}"
+            );
+        }
+        provider.sync_store().unwrap();
+        let mut data = Vec::new();
+        files_under(dir.path(), "data", &mut data);
+        assert!(data.is_empty(), "unexpected payload: {data:?}");
     }
 
     #[test]

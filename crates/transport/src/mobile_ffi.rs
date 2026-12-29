@@ -50,6 +50,8 @@ pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
+    #[error("reference rejected: {fallback}")]
+    ReferenceRejected { fallback: String },
     /// A caller-supplied value could not be parsed (hash, NodeId, token, JSON).
     #[error("invalid argument: {msg}")]
     InvalidArgument { msg: String },
@@ -594,6 +596,9 @@ impl From<ImportError> for FfiError {
             ImportError::RevokedEpoch { expected, current } => {
                 FfiError::RevokedEpoch { expected, current }
             }
+            ImportError::ReferenceRejected(reason) => Self::ReferenceRejected {
+                fallback: reason.as_str().to_owned(),
+            },
             ImportError::Transport(err) => err.into(),
         }
     }
@@ -724,25 +729,26 @@ impl Provider {
         })?;
         Ok(self
             .inner
-            .import_media_with_epoch(None, source, expected_epoch)?
+            .import_media_with_epoch(None, source, expected_epoch, false)?
             .into())
     }
 
     /// #413 / #1126 / #2476 (Android & iOS Folder): imports one original from [fd],
-    /// by reference to [path] when it is the same file, else by copy.
+    /// by reference to [path] when it is the same file, else by copy unless reference_only forbids it.
     /// Checks [expected_epoch] BEFORE duplicating [fd] (zero fd duplications on stale epoch).
     pub fn import_media(
         &self,
         path: Option<String>,
         fd: i32,
         expected_epoch: u64,
+        reference_only: bool,
     ) -> Result<MediaImport, FfiError> {
         self.inner.check_revoke_epoch(expected_epoch)?;
         let source = duplicate_fd(fd)?;
         let path = path.map(PathBuf::from);
         Ok(self
             .inner
-            .import_media_with_epoch(path.as_deref(), source, expected_epoch)?
+            .import_media_with_epoch(path.as_deref(), source, expected_epoch, reference_only)?
             .into())
     }
 
@@ -1665,7 +1671,10 @@ mod tests {
         let epoch = provider.current_revoke_epoch();
         let file = std::fs::File::open(&src).unwrap();
         let fd = file.as_raw_fd();
-        let import = provider.import_media(None, fd, epoch).unwrap();
+        assert!(
+            matches!(provider.import_media(None, fd, epoch, true), Err(FfiError::ReferenceRejected { fallback }) if fallback == "no_path")
+        );
+        let import = provider.import_media(None, fd, epoch, false).unwrap();
         assert_eq!(
             import.hash,
             hex32(blake3::hash(b"an original behind a content descriptor").as_bytes())
@@ -1679,7 +1688,7 @@ mod tests {
         );
         drop(file);
         assert!(
-            provider.import_media(None, -1, epoch).is_err(),
+            provider.import_media(None, -1, epoch, false).is_err(),
             "a bad descriptor is an error"
         );
         provider.shutdown();
@@ -1718,6 +1727,7 @@ mod tests {
                 Some("/nonexistent/also-must-not-open.jpg".to_owned()),
                 -1,
                 stale_epoch,
+                true,
             )
             .unwrap_err();
         assert!(

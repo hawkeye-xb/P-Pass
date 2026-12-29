@@ -570,6 +570,12 @@ final class LiveBackend: @unchecked Sendable {
             writeAllowed: { entitlementBox.canWriteAndCleanup },
             onPickedConfirmed: { [entitlementService = self.entitlementService] newlyTransferred in
                 await entitlementService.recordPickedConfirmed(newlyTransferred: newlyTransferred)
+            },
+            backgroundRemainingMs: { [window = self.window] in
+                // BGTask 不提供可靠的剩余时长。只使用 UIKit 明确给出的有限窗口，未知时直接结轮。
+                let remaining = await MainActor.run { UIApplication.shared.backgroundTimeRemaining }
+                guard remaining.isFinite, remaining > 0, remaining < .greatestFiniteMagnitude else { return 0 }
+                return min(Int64(min(remaining, 91) * 1000), window.shortRemainingMs)
             }
         )
         engineBox.engine = engine
@@ -1983,6 +1989,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             throw EntitlementGateError.readOnlyBlocked
         }
         try backend.autoRule.set(on)
+        Task { await backend.engine.syncCooldownWake() }
         backend.logger.log("auto-rule: saved enabled=\(on)")
         if !on {
             Task { await backend.livePhotoBackfill.cancelForUserStop() }

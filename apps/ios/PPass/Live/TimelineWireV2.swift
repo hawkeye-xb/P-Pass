@@ -3,7 +3,7 @@ import PPassCore
 
 /// 非核心层扩展的线协议结构（不触碰核心路径 `PPassCore/Proto/Messages.swift`）。
 /// 对齐 Rust `crates/proto/src/msgs.rs` 中的 M1/M2 字段：`duration_ms`、`thumbhash`、`source_count`、
-/// `ThumbSize::S1440`、`album.*` RPC 与 `FlowFetchRequest.source_album`。
+/// `ThumbSize::S1440`、`album.*` RPC。
 struct TimelinePageV2: Decodable, Equatable, Sendable {
     let items: [AssetMetaV2]
     let next: String?
@@ -112,50 +112,6 @@ struct AssetMetaV2: Decodable, Equatable, Sendable {
 struct ThumbGetV2: Encodable, Equatable, Sendable {
     let hash: String
     let size: UInt32
-}
-
-/// 扩展 `flow.offer` 请求（带可选 `source_album`，nil 时不上线保持与旧桌面兼容）。
-struct FlowFetchRequestV2: Encodable, Equatable, Sendable {
-    let queueSequence: UInt64
-    let pairingId: String
-    let leaseToken: String
-    let contentHash: String
-    let fileName: String
-    let mediaType: String
-    let provider: String
-    let captureAtMs: Int64
-    let sizeBytes: Int64
-    let source: String?
-    let sourceAlbum: String?
-
-    enum CodingKeys: String, CodingKey {
-        case queueSequence = "queue_sequence"
-        case pairingId = "pairing_id"
-        case leaseToken = "lease_token"
-        case contentHash = "content_hash"
-        case fileName = "file_name"
-        case mediaType = "media_type"
-        case provider
-        case captureAtMs = "capture_at_ms"
-        case sizeBytes = "size_bytes"
-        case source
-        case sourceAlbum = "source_album"
-    }
-
-    init(from base: FlowFetchRequest, sourceAlbum: String?) {
-        self.queueSequence = base.queueSequence
-        self.pairingId = base.pairingId
-        self.leaseToken = base.leaseToken
-        self.contentHash = base.contentHash
-        self.fileName = base.fileName
-        self.mediaType = base.mediaType
-        self.provider = base.provider
-        self.captureAtMs = base.captureAtMs
-        self.sizeBytes = base.sizeBytes
-        self.source = base.source
-        let trimmed = sourceAlbum?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.sourceAlbum = (trimmed?.isEmpty == false) ? trimmed : nil
-    }
 }
 
 /// `album.*` 虚拟相册线协议结构，对齐 Rust `crates/proto/src/msgs.rs`。

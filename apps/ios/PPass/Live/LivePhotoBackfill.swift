@@ -642,7 +642,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             switch failure {
             case .offline, .revokedEpoch, .reservationStale:
                 return .networkUnavailable
-            case .sourceMissing, .sourceChanged:
+            case .sourceMissing, .sourceChanged, .sourceUnavailable:
                 return .failed("companion temp source unavailable")
             }
         } catch {

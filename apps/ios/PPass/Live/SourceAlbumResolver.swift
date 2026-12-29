@@ -1,7 +1,7 @@
 import Foundation
 import PPassCore
 
-/// 解析一条待上传条目的来源相册名（`FlowFetchRequestV2.source_album`）：
+/// 解析一条待上传条目的来源相册名（`FlowFetchRequest.sourceAlbum`）：
 /// - 手选单次传输（`source == "picked"`）无来源相册，返回 nil；
 /// - 授权素材文件夹按 `FolderRegistry` 的展示名返回；
 /// - 系统相册按 `ScopeKey` 解码出的相册 id 查缓存映射（按需刷新相册列表，优先非「最近项目」的具体相册）。
@@ -32,6 +32,22 @@ final class SourceAlbumResolver: @unchecked Sendable {
         albumInfoById = [:]
         loadedAtMs = .min
         lock.unlock()
+    }
+
+    /// 只补来源，不重建请求，以免丢失伴随视频和拍摄时间等字段。
+    func enrich(_ request: FlowFetchRequest, bucketId: String?) -> FlowFetchRequest {
+        var wire = request
+        if request.source == "picked" {
+            wire.sourceKind = "picked"
+            wire.sourceAlbum = nil
+        } else if let bucketId {
+            let folder = ScopeKey.decode(bucketId).albums.contains { $0.hasPrefix("folder:") }
+            wire.sourceKind = folder ? "folder" : "library"
+            wire.sourceAlbum = resolve(source: request.source, bucketId: bucketId)
+        } else if wire.sourceKind == nil {
+            wire.sourceKind = "library"
+        }
+        return wire
     }
 
     func resolve(source: String?, bucketId: String) -> String? {
@@ -79,8 +95,7 @@ final class SourceAlbumResolver: @unchecked Sendable {
     }
 }
 
-/// 包装 `FlowDesktop`，在不修改核心路径 `PPassCore/Proto/Messages.swift` 的前提下，
-/// 将 `flow.offer` 升级为带 `source_album` 的 `FlowFetchRequestV2`；其余方法透明转发。
+/// 在发送前补齐来源，调用与错误处理统一由底层桌面端口负责。
 final class SourceAlbumAwareDesktop: FlowDesktop, @unchecked Sendable {
     private let inner: ControlPlaneDesktop
     private let resolveBucketId: @Sendable (UInt64) -> String?
@@ -99,20 +114,8 @@ final class SourceAlbumAwareDesktop: FlowDesktop, @unchecked Sendable {
     func hello() async throws -> Hello { try await inner.hello() }
 
     func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply {
-        let sourceAlbum: String?
-        if request.source == "picked" {
-            sourceAlbum = nil
-        } else if let bucketId = resolveBucketId(request.queueSequence) {
-            sourceAlbum = resolver.resolve(source: request.source, bucketId: bucketId)
-        } else {
-            sourceAlbum = nil
-        }
-        let wire = FlowFetchRequestV2(from: request, sourceAlbum: sourceAlbum)
-        do {
-            return try await inner.client.call(Methods.flowOffer, wire, as: FlowStatusReply.self)
-        } catch let rejection as ProtoRejection {
-            throw DesktopRejected(rejection.error, method: Methods.flowOffer)
-        }
+        let bucket = request.source == "picked" ? nil : resolveBucketId(request.queueSequence)
+        return try await inner.offer(resolver.enrich(request, bucketId: bucket))
     }
 
     func status(_ tuple: FlowTupleRef) async throws -> FlowStatusReply { try await inner.status(tuple) }

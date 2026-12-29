@@ -51,6 +51,12 @@ struct FlowFacts: Equatable {
     var confirmed: Int64 = 0
     var inScopeTotal: Int64?
     var failed: Int64 = 0
+    var waitingForStability: Int64 = 0
+    private var onlyChangingFiles: Bool { waitingForStability > 0 && failed == waitingForStability }
+    var troubleTextKey: String { onlyChangingFiles ? "state_waiting_for_stability" : "state_trouble" }
+    var failureSummary: String {
+        onlyChangingFiles ? L.s(troubleTextKey) : L.f("sync_failed_count", failed)
+    }
     var unfinished: Int64 = 0
     var lastSuccessAt: Int64 = 0
     var lastReachableAt: Int64 = 0
@@ -161,7 +167,7 @@ enum HomeProjection {
     private static func idleState(_ f: FlowFacts, noAlbums: Bool) -> BackupUiState {
         if noAlbums { return .noAlbums }
         if !f.countsReadable { return .idle }
-        if f.failed > 0 { return .trouble(L.f("sync_failed_count", f.failed)) }
+        if f.failed > 0 { return .trouble(f.failureSummary) }
         if allDone(f) { return .allSafe(ingested: Int(f.done)) }
         return .idle
     }
@@ -383,6 +389,7 @@ struct SyncRow: Identifiable, Equatable {
     static func reason(_ failure: SyncFailure?) -> String {
         switch failure {
         case .read: return L.s("sync_error_read")
+        case .waitingForStability: return L.s("state_waiting_for_stability")
         case .save: return L.s("sync_error_save")
         case .connection: return L.s("sync_error_connection")
         case .unknown, nil: return L.s("sync_error_unknown")
@@ -433,6 +440,7 @@ extension FlowFacts {
             f.syncSnapshot = c.syncSnapshot
             f.countsReadable = true
             f.confirmed = c.confirmed
+            f.waitingForStability = c.waitingForStability
             f.failed = c.byState[.failed] ?? 0
             f.unfinished = (c.byState[.pending] ?? 0) + (c.byState[.transferring] ?? 0) + (c.byState[.failed] ?? 0)
             f.lastSuccessAt = c.lastSuccessAt
@@ -441,6 +449,7 @@ extension FlowFacts {
             f.missingSourceAcknowledged = c.missingSourceAcknowledged
         case .failure:
             f.syncSnapshot = nil
+            f.waitingForStability = 0
             f.countsReadable = false
             f.confirmed = 0; f.failed = 0; f.unfinished = 0; f.lastSuccessAt = 0
             f.missingSourceUnacknowledged = 0; f.skippedByUser = 0; f.missingSourceAcknowledged = 0

@@ -30,6 +30,10 @@ pub struct FlowGrant {
     pub receipt_id: Option<String>,
     /// #1272: `"auto"`（自动备份）或 `"picked"`（手机上手动挑选）。手机不报时是 `"auto"`。
     pub source: String,
+    /// #2482：旧记录的空来源由 source 推导，拍摄时间 0 表示没有提示。
+    pub source_kind: Option<String>,
+    pub source_album: Option<String>,
+    pub capture_at_ms: i64,
     /// #2264: 可选伴随配对元数据（随 grant 持久化，确保 daemon 重启后 `resume_request` 无损恢复配对）。
     pub pair_group_id: Option<String>,
     pub pair_role: Option<String>,
@@ -164,6 +168,7 @@ macro_rules! grant_select_sql {
     () => {
         "SELECT p.node_id, f.queue_sequence, f.pairing_id, f.lease_token,
             f.content_hash, f.file_name, f.media_type, f.provider, f.state, f.receipt_id, f.source,
+            f.source_kind, f.source_album, f.capture_at_ms,
             f.pair_group_id, f.pair_role, f.pair_kind, f.pair_primary_hash
      FROM flow_delivery f JOIN pairing p ON p.id = f.pairing_id"
     };
@@ -204,8 +209,8 @@ impl Db {
         sqlx::query(
             "INSERT INTO flow_delivery
                 (pairing_id, queue_sequence, lease_token, content_hash, file_name, media_type, provider, state, receipt_id, last_resumed_ms, source,
-                 pair_group_id, pair_role, pair_kind, pair_primary_hash)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                 source_kind, source_album, capture_at_ms, pair_group_id, pair_role, pair_kind, pair_primary_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(pairing_id, queue_sequence) DO UPDATE SET
                 lease_token = excluded.lease_token,
                 content_hash = excluded.content_hash,
@@ -219,6 +224,9 @@ impl Db {
                 receipt_id = NULL,
                 last_resumed_ms = excluded.last_resumed_ms,
                 source = excluded.source,
+                source_kind = excluded.source_kind,
+                source_album = excluded.source_album,
+                capture_at_ms = excluded.capture_at_ms,
                 pair_group_id = excluded.pair_group_id,
                 pair_role = excluded.pair_role,
                 pair_kind = excluded.pair_kind,
@@ -235,6 +243,9 @@ impl Db {
         .bind(grant.state.as_str())
         .bind(now_ms)
         .bind(&grant.source)
+        .bind(&grant.source_kind)
+        .bind(&grant.source_album)
+        .bind(grant.capture_at_ms)
         .bind(&grant.pair_group_id)
         .bind(&grant.pair_role)
         .bind(&grant.pair_kind)
@@ -766,7 +777,8 @@ impl Db {
 
         let updated = sqlx::query(
             "UPDATE flow_delivery
-             SET lease_token = ?1, provider = ?2, last_resumed_ms = ?3
+             SET lease_token = ?1, provider = ?2, last_resumed_ms = ?3,
+                 source = ?9, source_kind = ?10, source_album = ?11, capture_at_ms = ?12
              WHERE pairing_id = ?4 AND queue_sequence = ?5
                AND state = 'completed'
                AND lease_token = ?6
@@ -781,6 +793,10 @@ impl Db {
         .bind(&expected_snap.lease_token)
         .bind(expected_receipt_id)
         .bind(&expected_snap.content_hash)
+        .bind(&grant.source)
+        .bind(&grant.source_kind)
+        .bind(&grant.source_album)
+        .bind(grant.capture_at_ms)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
@@ -839,15 +855,18 @@ impl Db {
                  receipt_id = NULL,
                  last_resumed_ms = ?5,
                  source = ?6,
-                 pair_group_id = ?7,
-                 pair_role = ?8,
-                 pair_kind = ?9,
-                 pair_primary_hash = ?10
-             WHERE pairing_id = ?11 AND queue_sequence = ?12
+                 source_kind = ?7,
+                 source_album = ?8,
+                 capture_at_ms = ?9,
+                 pair_group_id = ?10,
+                 pair_role = ?11,
+                 pair_kind = ?12,
+                 pair_primary_hash = ?13
+             WHERE pairing_id = ?14 AND queue_sequence = ?15
                AND state = 'completed'
-               AND lease_token = ?13
-               AND receipt_id = ?14
-               AND content_hash = ?15",
+               AND lease_token = ?16
+               AND receipt_id = ?17
+               AND content_hash = ?18",
         )
         .bind(&grant.lease_token)
         .bind(&grant.provider)
@@ -855,6 +874,9 @@ impl Db {
         .bind(&grant.media_type)
         .bind(now_ms)
         .bind(&grant.source)
+        .bind(&grant.source_kind)
+        .bind(&grant.source_album)
+        .bind(grant.capture_at_ms)
         .bind(&grant.pair_group_id)
         .bind(&grant.pair_role)
         .bind(&grant.pair_kind)
@@ -917,6 +939,9 @@ fn flow_grant_from_row(row: sqlx::sqlite::SqliteRow) -> FlowGrant {
         state: FlowGrantState::from_db(row.get::<String, _>("state").as_str()),
         receipt_id: row.get("receipt_id"),
         source: row.get("source"),
+        source_kind: row.get("source_kind"),
+        source_album: row.get("source_album"),
+        capture_at_ms: row.get("capture_at_ms"),
         pair_group_id: row.get("pair_group_id"),
         pair_role: row.get("pair_role"),
         pair_kind: row.get("pair_kind"),
@@ -960,11 +985,48 @@ mod tests {
             state,
             receipt_id: None,
             source: "auto".into(),
+            source_kind: None,
+            source_album: None,
+            capture_at_ms: 0,
             pair_group_id: None,
             pair_role: None,
             pair_kind: None,
             pair_primary_hash: None,
         }
+    }
+
+    #[tokio::test]
+    async fn folder_meta_legacy_insert_defaults_and_state_updates_preserve_metadata() {
+        let db = paired_db("pairing").await;
+        sqlx::query("INSERT INTO flow_delivery (pairing_id, queue_sequence, lease_token, content_hash, file_name, media_type, provider, state) VALUES ('pairing', 1, 'lease-1', zeroblob(32), '1.jpg', 'image/jpeg', 'provider', 'active')")
+            .execute(db.pool()).await.unwrap();
+        let meta = || {
+            sqlx::query_as::<_, (Option<String>, Option<String>, i64)>("SELECT source_kind, source_album, capture_at_ms FROM flow_delivery WHERE queue_sequence=1").fetch_one(db.pool())
+        };
+        assert_eq!(meta().await.unwrap(), (None, None, 0));
+        let mut g = grant(0, FlowGrantState::Active, 1);
+        sqlx::query("UPDATE flow_delivery SET source_kind='folder', source_album='Film', capture_at_ms=1234567890123").execute(db.pool()).await.unwrap();
+        let expected = (
+            Some("folder".to_string()),
+            Some("Film".to_string()),
+            1234567890123,
+        );
+        assert!(db.touch_active_flow_grant(&g, 123).await.unwrap());
+        assert_eq!(meta().await.unwrap(), expected);
+        assert!(db.cancel_flow_grant(&g).await.unwrap());
+        assert_eq!(meta().await.unwrap(), expected);
+        g = db
+            .flow_grant(&g.node_id, &g.pairing_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        g.state = FlowGrantState::Active;
+        db.upsert_flow_grant(&g).await.unwrap();
+        assert!(db.complete_flow_grant(&g, "receipt").await.unwrap());
+        assert_eq!(meta().await.unwrap(), expected);
+        g.lease_token = "lease-2".into();
+        assert!(db.rebind_completed_flow_grant(&g).await.unwrap());
+        assert_eq!(meta().await.unwrap(), expected);
     }
 
     #[tokio::test]

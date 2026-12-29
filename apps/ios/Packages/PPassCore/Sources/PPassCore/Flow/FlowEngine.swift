@@ -38,6 +38,10 @@ public actor FlowEngine {
     /// 手选队列（nil 表示未启用）；取件优先于自动备份，不入对账与计数。
     private let picked: PickedStore?
     /// App 当前在前台；手选 itemProvider 仅在进程存活时有效，只在此时传输。
+    private let cooldownSleep: @Sendable (Int64) async throws -> Void
+    private var cooldownTask: Task<Void, Never>?
+    private var cooldownAtMs: Int64?
+    private let backgroundRemainingMs: @Sendable () async -> Int64
     private let isForeground: @Sendable () -> Bool
     /// 「自动备份」规则开关；关时只跑手选队列。
     private let autoRuleEnabled: @Sendable () -> Bool
@@ -275,6 +279,8 @@ public actor FlowEngine {
         autoRuleEnabled: @escaping @Sendable () -> Bool = { true },
         writeAllowed: @escaping @Sendable () -> Bool = { true },
         onPickedConfirmed: (@Sendable (Bool) async -> Void)? = nil,
+        backgroundRemainingMs: @escaping @Sendable () async -> Int64 = { 0 },
+        cooldownSleep: (@Sendable (Int64) async throws -> Void)? = nil,
         sleep: (@Sendable (Int64) async throws -> Void)? = nil
     ) {
         self.store = store
@@ -303,6 +309,8 @@ public actor FlowEngine {
         self.autoRuleEnabled = autoRuleEnabled
         self.writeAllowed = writeAllowed
         self.onPickedConfirmed = onPickedConfirmed
+        self.cooldownSleep = cooldownSleep ?? { try await taskSleepMs($0) }
+        self.backgroundRemainingMs = backgroundRemainingMs
         self.sleep = sleep ?? taskSleepMs
         paused = control.paused()
         waitReason = control.waitReason()
@@ -394,6 +402,52 @@ public actor FlowEngine {
         scheduler.setBacklog(pending > 0 && !paused)
     }
 
+    deinit { cooldownTask?.cancel() }
+
+    private func clearCooldownWake() {
+        cooldownTask?.cancel()
+        cooldownTask = nil
+        cooldownAtMs = nil
+        scheduler.setCooldownWake(nil)
+    }
+
+    /// 订单是唯一真值；唤醒计划只记最近一拍。已到期却没传走的订单交给原有条件/故障唤醒，不立即自触发。
+    public func syncCooldownWake() {
+        guard !control.paused(), writeAllowed(), autoRuleEnabled(), let owner = pairingId() else {
+            return clearCooldownWake()
+        }
+        let now = clock()
+        let next: Int64?
+        do {
+            next = try store.currentInStates([.pending]).lazy.filter {
+                $0.tracksChangingSource && $0.nextRetryAtMs > now && self.inScope($0.bucketId)
+            }.map(\.nextRetryAtMs).min()
+        } catch {
+            log("cooldown: failed to read pending deadlines (\(type(of: error)))")
+            return
+        }
+        guard let next else { return clearCooldownWake() }
+        scheduler.setCooldownWake(next)
+        if cooldownAtMs == next && (cooldownTask != nil) == isForeground() { return }
+        cooldownTask?.cancel()
+        cooldownAtMs = next
+        cooldownTask = nil
+        guard isForeground() else { return }
+        cooldownTask = Task { [weak self, cooldownSleep] in
+            do { try await cooldownSleep(next - now) } catch { return }
+            await self?.cooldownElapsed(next, owner: owner)
+        }
+    }
+
+    private func cooldownElapsed(_ deadline: Int64, owner: String) async {
+        guard !Task.isCancelled, cooldownAtMs == deadline else { return }
+        cooldownTask = nil
+        guard isForeground(), pairingId() == owner, autoRuleEnabled(), writeAllowed(), !control.paused(), clock() >= deadline else {
+            return syncCooldownWake()
+        }
+        await trigger(.foregroundMediaChange)
+    }
+
     private func globalState() -> GlobalState {
         if control.paused() { return .paused }
         if cycleActive { return .running }
@@ -441,6 +495,7 @@ public actor FlowEngine {
     public func start() async {
         if started { return }
         started = true
+        syncCooldownWake()
         // 替被杀进程留下的未闭合轮补记终态（不带计数，由桌面按证据重算）。
         if let abandoned = (try? store.openRoundId()) ?? nil {
             log("round \(abandoned): closing the round a killed process left open")
@@ -463,7 +518,7 @@ public actor FlowEngine {
 
     private func triggerAndCaptureGeneration(_ reason: TriggerReason) async -> (started: Bool, generation: UInt64?) {
         if reason == .scopeAdded {
-            do { try store.markScanDirty() } catch { log("trigger \(reason): mark scan dirty failed (\(error))") }
+            do { try markScanDirty() } catch { log("trigger \(reason): mark scan dirty failed (\(error))") }
         }
         guard writeAllowed() else {
             log("trigger \(reason.rawValue): blocked by entitlement read-only mode (prefs preserved)")
@@ -602,10 +657,10 @@ public actor FlowEngine {
         }
     }
 
-    /// 暂停仅在备份中有效：写暂停标志 → 退出循环（传输端口同步发 `flow.suspend`）→ 释放租约。
+    /// 暂停在备份中或已登记冷却唤醒时有效：写暂停标志 → 退出循环（传输端口同步发 `flow.suspend`）→ 释放租约。
     @discardableResult
     public func pause() async -> Bool {
-        guard globalState() == .running else {
+        guard globalState() == .running || (cooldownAtMs != nil && !control.paused()) else {
             log("pause ignored: not running (\(globalState().rawValue))")
             return false
         }
@@ -613,6 +668,7 @@ public actor FlowEngine {
         let interrupted = (try? store.openRoundId()) ?? nil
         cycleBox.beginCancel(reason: .userPaused)
         setPausedFlag(true)
+        clearCooldownWake()
         clearPendingTriggers()
         pendingStopReason = nil
         await cancelAndJoinCycle()
@@ -624,6 +680,8 @@ public actor FlowEngine {
 
     /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
+        clearCooldownWake()
+        defer { clearCooldownWake() }
         cycleBox.beginCancel(reason: .disconnected)
         clearPendingTriggers()
         pendingStopReason = nil
@@ -639,6 +697,7 @@ public actor FlowEngine {
     /// 试用到期 / 账本只读时中止当前轮次并抑制后台唤醒，但绝不改写用户的自动备份、暂停偏好或 `hasBacklog` 磁盘事实；
     /// 若暂停 join 期间已恢复可写（如用户激活 7 天宽限）且收到新触发，立即续起新循环避免触发遗留在空转队列。
     public func suspendForReadOnlyEntitlement() async {
+        clearCooldownWake()
         cycleBox.beginCancel(reason: .entitlementBlocked)
         clearPendingTriggers()
         pendingStopReason = nil
@@ -707,6 +766,7 @@ public actor FlowEngine {
         await cancelAndJoinCycle()
         let boundary = Set(snapshot.targets.map { MediaOrder.key($0.mediaId) })
         let inFlight = try store.currentInStates([.transferring]).filter { boundary.contains(MediaOrder.key($0.mediaId)) }
+        defer { syncCooldownWake() }
         let result = try store.cancelRemaining(snapshot.targets, audit: audit(AuditKinds.roundControlled, ["action": "cancel", "skipped": "\(snapshot.count)"]))
         for order in inFlight { await delivery.discardPartial(orderId: order.id, pairingId: order.pairingId) }
         log("cancel: \(result.written) photos skipped (\(result.ordersSkipped) orders, \(result.untouched) settled since the dialog)")
@@ -758,7 +818,8 @@ public actor FlowEngine {
         }
         var result = OrderCounts(byState: states, confirmed: base.confirmed, lastSuccessAt: base.lastSuccessAt,
                                  missingSourceUnacknowledged: base.missingSourceUnacknowledged,
-                                 missingSourceAcknowledged: base.missingSourceAcknowledged)
+                                 missingSourceAcknowledged: base.missingSourceAcknowledged,
+                                 waitingForStability: Int64(items.filter { $0.failed && $0.lastError == .waitingForStability }.count))
         result.syncSnapshot = items
         return result
     }
@@ -795,13 +856,12 @@ public actor FlowEngine {
 
     private func syncItem(_ order: Order, clip: CompanionOrder?) async throws -> SyncItem? {
         try Task.checkCancellation()
-        let id = SyncItem.ID(orderId: order.id, companionId: clip?.id, pairingId: order.pairingId, version: order.sourceVersion)
         // 读取元数据会打开目录授权；已从范围移除的来源绝不访问。只隔离来源失效，其他错误原样抛出。
         guard inScope(order.bucketId) else { return nil }
         let details: MediaDetails?
         do {
             guard let actual = try await media.lookup(order.mediaId), inScope(actual.snapshot.bucketId),
-                  MediaOrder.same(actual.snapshot.sourceVersion, order.sourceVersion) else { return nil }
+                  MediaOrder.same(actual.snapshot.sourceVersion, order.sourceVersion) || (clip == nil && order.tracksChangingSource) else { return nil }
             details = actual
         } catch is SourceUnavailable {
             details = nil
@@ -810,6 +870,9 @@ public actor FlowEngine {
         guard inScope(order.bucketId), let current = try store.currentForMedia(order.mediaId), current.id == order.id,
               current.state == order.state else { return nil }
         if let clip, try store.companionOrder(clip.id)?.state != clip.state { return nil }
+        // 正在封片的同一订单跟踪内容变化。按钮绑定展示时的真实版本，旧按钮不跟随变化。
+        let id = SyncItem.ID(orderId: order.id, companionId: clip?.id, pairingId: order.pairingId,
+                             version: details?.snapshot.sourceVersion ?? order.sourceVersion)
         guard let details else {
             // 无法复核当前版本：明确标成暂不可用，不把旧版失败算成可重试的新失败。
             return SyncItem(id: id, mediaId: order.mediaId, fileName: clip == nil ? order.fileName : clip?.fileName,
@@ -829,12 +892,17 @@ public actor FlowEngine {
         try Task.checkCancellation()
         guard autoRuleEnabled(), pairingId() == id.pairingId, let order = try store.get(id.orderId), order.pairingId == id.pairingId,
               inScope(order.bucketId) else { return (false, nil) }
+        guard MediaOrder.same(order.sourceVersion, id.version) || (id.companionId == nil && order.tracksChangingSource) else {
+            return (false, nil)
+        }
         let details = try await media.lookup(order.mediaId)
         try Task.checkCancellation()
+        // 写入仍精确匹配读取前的账本版本；受理后由 processExisting 沿主线刷新变化中的来源。
+        let ledgerID = SyncItem.ID(orderId: order.id, companionId: id.companionId, pairingId: order.pairingId, version: order.sourceVersion)
         guard let details, inScope(order.bucketId), inScope(details.snapshot.bucketId),
               MediaOrder.same(details.snapshot.sourceVersion, id.version),
               writeAllowed(), autoRuleEnabled(), pairingId() == id.pairingId,
-              try store.retrySyncItem(id, audit: audit(AuditKinds.roundControlled, ["action": "retry"])) else {
+              try store.retrySyncItem(ledgerID, audit: audit(AuditKinds.roundControlled, ["action": "retry"])) else {
             return (false, nil)
         }
         bump()
@@ -1057,6 +1125,10 @@ public actor FlowEngine {
     }
 
     private func runCycle(_ reasons: [TriggerReason], restrictedPickedBatches: Set<UInt64>? = nil) async throws {
+        defer {
+            media.invalidateFolderScan()
+            syncCooldownWake()
+        }
         let userPresent = reasons.contains { $0.userPresent }
         let reconcile = reasons.contains { $0.reconcile }
         let names = reasons.map(\.rawValue)
@@ -1111,7 +1183,7 @@ public actor FlowEngine {
         }
         guard transferWork else {
             log("cycle \(names): nothing to transfer")
-            recovered("nothing left to transfer")
+            if !hasFutureCooldown { recovered("nothing left to transfer") }
             return settle(nil)
         }
         let reach = await probe.probe()
@@ -1196,7 +1268,7 @@ public actor FlowEngine {
         setPending(todo)
         if todo == 0, try store.scanState().dirty {
             // 扫描脏时计数就是全量差集：一张待办都没有 = 扫描也取不到东西，在入口就收掉，不为它申请租约。
-            try store.finishScan()
+            try finishScan()
             log("cycle \(names): reconcile scan has nothing to do (full diff is empty); cleared before the lease")
         }
         return sourcePresenceTrusted
@@ -1213,6 +1285,8 @@ public actor FlowEngine {
 
     /// 退到后台：正在传的是手选的一张且未持有持续后台窗口时打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
     public func onAppBackground() async {
+        cooldownTask?.cancel()
+        cooldownTask = nil
         guard processingPicked else { return }
         guard !lease.allowsPickedInBackground else {
             log("app left the foreground while a picked photo was in flight, but continued background task is active: keeping the loop running")
@@ -1240,6 +1314,16 @@ public actor FlowEngine {
         do { try store.closeRound(counts.isEmpty ? nil : finishedAudit(roundId, counts)) } catch { log("round \(roundId): close failed (\(error))") }
     }
 
+    private func markScanDirty() throws {
+        media.invalidateFolderScan()
+        try store.markScanDirty()
+    }
+
+    private func finishScan() throws {
+        media.invalidateFolderScan()
+        try store.finishScan()
+    }
+
     /// 入口游标就位：G 缺失或照片库身份变化时从当前位置起步并置脏扫描（仅读元数据）。
     /// 当媒体源的 G 不精确时，每个对账轮均将扫描置脏以便按 id 兜底找回漏项。
     private func prepareCursors(reconcile: Bool) async throws {
@@ -1250,7 +1334,7 @@ public actor FlowEngine {
             try await resetDiscovery(state == nil ? "no cursor yet" : "photo library identity changed", identity: identity)
         }
         if reconcile && !media.preciseDiscovery {
-            try store.markScanDirty()
+            try markScanDirty()
             log("discovery: G may be misplaced (not precise); reconcile round marks the scan dirty")
         }
     }
@@ -1265,23 +1349,27 @@ public actor FlowEngine {
         case let .some(explicit): id = explicit
         }
         try store.saveDiscoveryState(DiscoveryState(position: position, libraryIdentity: id))
-        try store.markScanDirty()
+        try markScanDirty()
         log("discovery: \(why); G reset to the current position, reconcile scan marked dirty")
     }
 
-    /// 入口：这一轮有没有可能取到东西（不读文件、不走网络）。只为「问桌面还在吗」而申请租约只在兜底轮（[askPresence]）。
+    private var hasFutureCooldown: Bool { cooldownAtMs.map { $0 > clock() } ?? false }
+
+    /// 入口只查元数据，不导入文件、不走网络。只有周期兜底才会单为桌面对账申请租约。
     private func hasWork(reconcile: Bool, askPresence: Bool) async throws -> Bool {
         // 传输中不看范围（在飞时相册被移出范围的那一行还要改待传输 + 丢弃半截）；待传输只算范围内的。
         if try !store.currentInStates([.transferring], afterId: 0, limit: 1).isEmpty { return true }
-        if try store.currentInStates([.pending]).contains(where: { inScope($0.bucketId) }) { return true }
-        if try store.scanState().dirty { return true }
+        // 不精确的 G 每次回前台都会置脏。只有扫描确实找到新素材才需要网络；
+        // 扫描也会刷新封片后的范围键，所以在扫描之后重新查询就绪订单。
+        if try store.scanState().dirty, try await scanStep() != nil { return true }
+        if try store.readyOrders([.pending], afterId: 0, limit: .max, now: clock()).contains(where: { inScope($0.bucketId) }) { return true }
         switch try await discoveryStep() {
         case .item: return true
         case .reset: return true
         case .none: break
         }
         if !reconcile { return false }
-        if try store.currentInStates([.failed]).contains(where: { $0.attempts < OrderStoreLimits.maxFailures && inScope($0.bucketId) }) { return true }
+        if try store.currentInStates([.failed]).contains(where: { $0.nextRetryAtMs <= clock() && $0.attempts < OrderStoreLimits.maxFailures && inScope($0.bucketId) }) { return true }
         return try askPresence && !store.confirmedWithHashAfter(0, limit: 1).isEmpty
     }
 
@@ -1310,6 +1398,8 @@ public actor FlowEngine {
 
     /// 逐张循环本体。返回退出原因（nil = 取不到下一张，正常结束）。
     private func loop(_ round: Round) async throws -> WaitReason? {
+        let deadline = monotonic() + 90_000
+        var waitBudget: Int64 = 90_000
         while true {
             try Task.checkCancellation()
             // 每张开始前重检条件与租约状态。
@@ -1317,7 +1407,25 @@ public actor FlowEngine {
             if let reason = waitReasonOf(conditions(), userPresent: round.userPresent) { return reason }
             if !lease.isHeld() { return .executionBlocked }
             guard let pairingId = pairingId() else { return .notPaired }
-            guard let item = try await pickNext(round) else { return nil }
+            guard let item = try await pickNext(round) else {
+                // 已处理完所有就绪素材。只回看冷却项，不重跑本轮的普通失败和已延期视频。
+                guard !round.pickedOnly, let next = try store.currentInStates([.pending])
+                    .filter({ $0.tracksChangingSource && inScope($0.bucketId) && !round.handled.contains($0.id) })
+                    .map(\.nextRetryAtMs).min() else { return nil }
+                let delay = max(0, next - clock())
+                if delay > 0 {
+                    guard delay <= min(waitBudget, deadline - monotonic()) else { return nil }
+                    if !isForeground() {
+                        let remaining = await backgroundRemainingMs()
+                        guard delay < remaining, lease.isHeld() else { return nil }
+                    }
+                    waitBudget -= delay
+                    try await sleep(delay)
+                    guard clock() >= next else { return nil }
+                }
+                round.retryAfter = 0
+                continue
+            }
             if case let .existing(order, _) = item, !round.handled.insert(order.id).inserted {
                 log("order \(order.id) picked twice in one round; stopping to avoid a spin")
                 return nil
@@ -1390,9 +1498,10 @@ public actor FlowEngine {
             case .none: break
             }
             let states: Set<OrderState> = round.reconcile ? [.pending, .failed] : [.pending]
-            let batch = try store.currentInStates(states, afterId: round.retryAfter, limit: Self.retryBatch)
+            let batch = try store.readyOrders(states, afterId: round.retryAfter, limit: Self.retryBatch, now: clock())
             for order in batch {
                 round.retryAfter = order.id
+                if round.handled.contains(order.id) { continue }
                 if order.state == .failed && order.attempts >= OrderStoreLimits.maxFailures { continue }
                 // 范围是查询条件：相册被移出范围的待传输 / 失败行不取（相册加回来再取）。
                 if !inScope(order.bucketId) { continue }
@@ -1411,6 +1520,13 @@ public actor FlowEngine {
     private func needsNewOrder(_ s: MediaSnapshot) throws -> Bool {
         if try store.isSkipped(s.mediaId) { return false }
         guard let current = try store.currentForMedia(s.mediaId) else { return true }
+        if current.state.isOpen && current.tracksChangingSource {
+            // 封片可能改变拍摄日期与范围键，必须在待传查询按范围过滤之前刷新。
+            if current.bucketId != s.bucketId || current.sourceVersion != s.sourceVersion {
+                _ = try store.refreshSource(current, snapshot: s)
+            }
+            return false
+        }
         if current.sourceVersion != s.sourceVersion { return true }
         return current.state == .skippedByUser
     }
@@ -1423,7 +1539,7 @@ public actor FlowEngine {
             let batch = try await media.inScope(after: scan.cursor, limit: Self.sourceBatch)
             try Task.checkCancellation()
             if batch.isEmpty {
-                try store.finishScan()
+                try finishScan()
                 log("reconcile scan finished")
                 return nil
             }
@@ -1569,7 +1685,9 @@ public actor FlowEngine {
                     await onPickedConfirmed(newlyTransferred)
                 }
                 return settle(newlyTransferred ? .delivered : .alreadyThere)
-            case .sourceMissing:
+            case .sourceUnavailable:
+                return .exit(.sourceUnavailable)
+            case .sourceMissing, .sourceChanged:
                 await self.delivery.discardPartial(orderId: request.orderId, pairingId: pid)
                 return settle(.failed)
             case .itemFailure:
@@ -1679,6 +1797,9 @@ public actor FlowEngine {
         case .revokedEpoch:
             // 原配对撤配代次过期：不建行、不推进游标、不计失败，退出本轮。
             return .exit(self.pairingId() == nil ? .notPaired : .desktopUnreachable)
+        case .sourceChanged, .referenceRejected:
+            let row = try store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .pending, pairingId: pairingId, fileName: details.fileName))
+            return try await deferImport(row, version: version, rejected: imported == .referenceRejected, progress: progress, round: round)
         case .sourceMissing:
             // 照片库还列着、文件读不到：记「源已删」（同版本即结局，不再算待办），游标推进。
             let record = itemAudit(AuditKinds.itemSourceMissing, snapshot.mediaId, ["mediaId": snapshot.mediaId])
@@ -1727,10 +1848,13 @@ public actor FlowEngine {
             return .exit(.sourceUnavailable)
         }
         try Task.checkCancellation()
-        guard let details, details.snapshot.sourceVersion == order.sourceVersion else {
+        guard let details, details.snapshot.sourceVersion == order.sourceVersion || order.tracksChangingSource else {
             // 原图没了；或中断期间被编辑成了新版本——这一行描述的版本已不存在，新版本由扫描 / 发现另起一行。
             try await settleSourceMissing(order, reason: details == nil ? "gone" : "version_changed", discard: transferring)
             return .next
+        }
+        if order.tracksChangingSource && (details.snapshot.sourceVersion != order.sourceVersion || details.snapshot.bucketId != order.bucketId) {
+            guard try store.refreshSource(order, snapshot: details.snapshot) else { return .next }
         }
         if !inScope(details.snapshot.bucketId) {
             // 在途的这张所在相册被移出范围：不续传，丢弃半截；它从待办里消失（范围是查询条件）。
@@ -1760,6 +1884,8 @@ public actor FlowEngine {
             return .next
         case .revokedEpoch:
             return .exit(self.pairingId() == nil ? .notPaired : .desktopUnreachable)
+        case .sourceChanged, .referenceRejected:
+            return try await deferImport(order, version: details.snapshot.sourceVersion, rejected: imported == .referenceRejected, progress: Progress(), round: round)
         case .sourceMissing:
             try await settleSourceMissing(order, reason: "gone", discard: transferring)
             return .next
@@ -1774,6 +1900,9 @@ public actor FlowEngine {
             let hash = handle.contentHash
             return try await withHeldImport(handle) {
                 if let recorded = order.contentHash, recorded != hash {
+                    if order.tracksChangingSource {
+                        return try await self.deferImport(order, version: details.snapshot.sourceVersion, rejected: false, progress: Progress(), round: round)
+                    }
                     // 同一版本读出了另一份字节（中断期间被原地改写、版本没跟上）：这一行的 lease 描述的那份内容已不存在——
                     // 源已删 + cancel_tuple；**现在的字节另起一行传**（不另起的话版本没变，扫描不再建行，这张就漏传了）。
                     guard try await self.settleSourceMissing(order, reason: "content_changed", discard: true) else {
@@ -1790,6 +1919,20 @@ public actor FlowEngine {
                 return try await self.deliverAndCommit(row, handle: handle, details: details, progress: Progress(), round: round, pairingId: pairingId)
             }
         }
+    }
+
+    private func deferImport(_ order: Order, version: String, rejected: Bool, progress: Progress, round: Round) async throws -> StepResult {
+        let attention = rejected || order.changeRetries + 1 >= OrderStoreLimits.maxChangeRetries
+        let audit = attention ? itemAudit(AuditKinds.itemAttention, order.mediaId, [
+            "reason": rejected ? "reference_rejected" : "waiting_for_stability", "queueSequence": String(order.id),
+        ]) : nil
+        if try store.deferImport(order, version: version, rejected: rejected, advance: progress.advance, scanTo: progress.scanTo, audit: audit) {
+            if let audit { countOutcome(audit) }
+            if !attention { round.handled.remove(order.id) }
+            if order.state == .transferring { await delivery.discardPartial(orderId: order.id, pairingId: order.pairingId) }
+            bump()
+        }
+        return .next
     }
 
     /// #2476：单件导入句柄全退出作用域守卫——无论正常返回任一业务分支或异常/取消退出，离开作用域时一律按精确句柄释放（幂等）。
@@ -1897,8 +2040,12 @@ public actor FlowEngine {
                 }
             }
             return .next
+        case .sourceUnavailable:
+            return .exit(.sourceUnavailable)
+        case .sourceChanged:
+            return try await deferImport(order, version: details.snapshot.sourceVersion, rejected: false, progress: progress, round: round)
         case .sourceMissing:
-            // 原图在供数期间被删 / 被改：源已删，不计失败；丢弃桌面半截（句柄由外层 withHeldImport 释放）。
+            // 原图在供数期间被删：源已删，不计失败；丢弃桌面半截（句柄由外层 withHeldImport 释放）。
             let record = itemAudit(AuditKinds.itemSourceMissing, order.mediaId, ["queueSequence": "\(order.id)"])
             if try store.transition(order.id, expected: [.transferring], to: .skippedSourceMissing, countAttempt: false, contentHash: nil, advance: progress.advance, scanTo: progress.scanTo, audit: record) {
                 countOutcome(record)
@@ -2122,6 +2269,7 @@ public actor FlowEngine {
     private struct SourcePresencePlan {
         let mark: [Int64]
         let clear: [Int64]
+        var missingChanges: [Order] = []
     }
 
     /// 对账轮入口（只读元数据、不持有租约）：仅当相关来源全部可信时按差集写 `source_missing`。
@@ -2142,6 +2290,16 @@ public actor FlowEngine {
             log("source_missing: a source could not confirm which items are gone; nothing written")
             return false
         }
+        guard !Task.isCancelled else { return false }
+        do {
+            for order in plan.missingChanges {
+                try Task.checkCancellation()
+                try await settleSourceMissing(order, reason: "gone", discard: false)
+            }
+        } catch {
+            log("source_missing: change reconciliation interrupted (\(type(of: error)))")
+            return false
+        }
         var marked = 0, cleared = 0
         for id in plan.mark where (try? store.setSourceMissing(id, missing: true, audit: nil)) == true { marked += 1 }
         for id in plan.clear where (try? store.setSourceMissing(id, missing: false, audit: nil)) == true { cleared += 1 }
@@ -2158,7 +2316,7 @@ public actor FlowEngine {
         let orders = try store.currentOrders().cursor()
         var snap = try await snapshots.next()
         while let order = try orders.next() {
-            guard order.state == .confirmed else { continue }
+            guard order.state == .confirmed || (order.tracksChangingSource && (order.state == .pending || order.state == .failed)) else { continue }
             while let s = snap, MediaOrder.precedes(s.mediaId, order.mediaId) { snap = try await snapshots.next() }
             if let s = snap, MediaOrder.same(s.mediaId, order.mediaId) {
                 if order.sourceMissing { clear.append(order.id) }
@@ -2171,12 +2329,17 @@ public actor FlowEngine {
         guard let existing = try await media.existingIds(unlisted.map(\.mediaId)) else { return nil }
         let present = Set(existing.map(MediaOrder.key))
         var mark: [Int64] = []
+        var missingChanges: [Order] = []
         for order in unlisted {
             let isPresent = present.contains(MediaOrder.key(order.mediaId))
+            if order.tracksChangingSource {
+                if !isPresent { missingChanges.append(order) }
+                continue
+            }
             if !isPresent && !order.sourceMissing { mark.append(order.id) }
             if isPresent && order.sourceMissing { clear.append(order.id) }
         }
-        return SourcePresencePlan(mark: mark, clear: clear)
+        return SourcePresencePlan(mark: mark, clear: clear, missingChanges: missingChanges)
     }
 
     // MARK: 待办（现算）

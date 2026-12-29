@@ -138,6 +138,11 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
         update { $0.constraint = reason.rawValue }
     }
 
+    public func setCooldownWake(_ atMs: Int64?) {
+        guard plan.cooldownAtMs != atMs else { return }
+        update { $0.cooldownAtMs = atMs }
+    }
+
     public func setBacklog(_ hasBacklog: Bool) {
         lock.lock()
         var p = JSONFile.read(BackgroundWakePlan.self, url, logger: logger) ?? BackgroundWakePlan()

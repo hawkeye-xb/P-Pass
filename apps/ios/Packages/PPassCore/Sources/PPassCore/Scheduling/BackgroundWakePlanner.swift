@@ -1,5 +1,5 @@
 // BGProcessingTask 唤醒计划：iOS 同一 identifier 仅能挂一条请求，故将唤醒合成单一「下一条最该挂的请求」：
-// 约束唤醒（Wi-Fi / 电量）> 探测梯当前一拍 > 5 小时周期兜底。
+// 约束唤醒（Wi-Fi / 电量）> 文件冷却、探测梯当前一拍与 5 小时周期兜底中的最早一项。
 // - requiresNetworkConnectivity = true：无网不唤醒；仅 Wi-Fi 由引擎入口判断（iOS 系统接口无法要求不计流量）。
 // - 周期兜底/探测梯/Wi-Fi 约束 requiresExternalPower = false：避免要求插电减少窗口或延误探测；仅电量约束设 true。
 import Foundation
@@ -24,6 +24,7 @@ public struct BackgroundWakePlan: Codable, Equatable, Sendable {
     public var constraint: String?
     /// 是否存在未清空的待传积压：为 true 时挂载夜间插电长任务 `nightly`。
     public var hasBacklog: Bool
+    public var cooldownAtMs: Int64?
 
     public init(probeRung: Int? = nil, probeAnchor: TimeInterval? = nil, constraint: String? = nil, hasBacklog: Bool = false) {
         self.probeRung = probeRung
@@ -33,7 +34,7 @@ public struct BackgroundWakePlan: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case probeRung, probeAnchor, constraint, hasBacklog
+        case probeRung, probeAnchor, constraint, hasBacklog, cooldownAtMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,6 +42,7 @@ public struct BackgroundWakePlan: Codable, Equatable, Sendable {
         probeRung = try container.decodeIfPresent(Int.self, forKey: .probeRung)
         probeAnchor = try container.decodeIfPresent(TimeInterval.self, forKey: .probeAnchor)
         constraint = try container.decodeIfPresent(String.self, forKey: .constraint)
+        cooldownAtMs = try container.decodeIfPresent(Int64.self, forKey: .cooldownAtMs)
         hasBacklog = try container.decodeIfPresent(Bool.self, forKey: .hasBacklog) ?? false
     }
 }
@@ -72,6 +74,16 @@ public enum BackgroundWakePlanner {
 
     /// 白天通道当前最该挂的那一条请求。永远有一条（至少是周期兜底）。
     public static func next(_ plan: BackgroundWakePlan, now: Date) -> BackgroundTaskRequestSpec {
+        let other = nextWithoutCooldown(plan, now: now)
+        guard let ms = plan.cooldownAtMs, let otherDate = other.earliestBeginDate else { return other }
+        let due = Date(timeIntervalSince1970: Double(ms) / 1000)
+        guard due < otherDate else { return other }
+        // 与增量触发同样只取到期待传，不消费探测梯，也不因等待封片触发整库对账。
+        return BackgroundTaskRequestSpec(identifier: identifier, earliestBeginDate: due,
+                                         requiresNetworkConnectivity: true, requiresExternalPower: false, reason: .mediaChange)
+    }
+
+    private static func nextWithoutCooldown(_ plan: BackgroundWakePlan, now: Date) -> BackgroundTaskRequestSpec {
         if let raw = plan.constraint, let reason = WaitReason(rawValue: raw) {
             return BackgroundTaskRequestSpec(
                 identifier: identifier, earliestBeginDate: nil, requiresNetworkConnectivity: true,
@@ -104,6 +116,9 @@ public enum BackgroundWakePlanner {
     /// 引擎在这一轮里若成功（`cancelUnreachableProbes`）或又登记了新的唤醒，会经 [PlannedWakeScheduler] 再改计划。
     public static func afterRun(_ plan: BackgroundWakePlan, ran reason: TriggerReason, now: Date) -> BackgroundWakePlan {
         var p = plan
+        if let due = p.cooldownAtMs, Double(due) <= now.timeIntervalSince1970 * 1000 {
+            p.cooldownAtMs = nil
+        }
         switch reason {
         case .constraintsMet:
             p.constraint = nil
