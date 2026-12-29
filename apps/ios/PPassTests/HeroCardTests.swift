@@ -64,17 +64,29 @@ final class HeroCardTests: XCTestCase {
         func visit(_ object: Any) {
             guard let node = object as? NSObject, seen.insert(ObjectIdentifier(node)).inserted else { return }
             if node.accessibilityLabel != nil { result.append(node) }
-            if let children = node.accessibilityElements { children.forEach(visit) }
-            else {
-                let count = node.accessibilityElementCount()
-                if (1..<10000).contains(count) {
-                    for i in 0..<count { if let child = node.accessibilityElement(at: i) { visit(child) } }
-                }
+            // 显式数组为空不代表按索引访问的动态子项也为空。两条路径共用 seen 去重。
+            node.accessibilityElements?.forEach(visit)
+            let count = node.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for i in 0..<count { if let child = node.accessibilityElement(at: i) { visit(child) } }
             }
             (node as? UIView)?.subviews.forEach(visit)
         }
         visit(view)
         return result
+    }
+
+    func testIndexedContainerStillExposesActionsWhenExplicitElementsAreEmpty() throws {
+        final class IndexedContainer: UIView {
+            let action = UIButton(type: .system)
+            override func accessibilityElementCount() -> Int { 1 }
+            override func accessibilityElement(at index: Int) -> Any? { index == 0 ? action : nil }
+        }
+        let container = IndexedContainer()
+        container.accessibilityElements = []
+        container.action.accessibilityLabel = "准备导入 · A.mov"
+        let element = try XCTUnwrap(elements(container).first { $0.accessibilityLabel == "准备导入 · A.mov" })
+        XCTAssertTrue(element === container.action)
     }
 
     func test2508RedCardOpensDetailsAndSameCountPairChangeReplacesRows() throws {
