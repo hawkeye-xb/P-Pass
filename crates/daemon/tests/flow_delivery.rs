@@ -85,12 +85,29 @@ async fn mismatched_epoch_lease_or_hash_never_starts_a_native_fetch() {
     );
     let db = paired_db("epoch-current", provider_transport.node_id()).await;
     let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
-    let provider = provider_transport.local_addr().to_string();
-    let current = request("epoch-current", "lease-current", hash, provider.clone());
-    delivery
-        .offer(provider_transport.node_id(), &current)
-        .await
-        .unwrap();
+    // 只写入可用授权，不调用会自行启动下载的 offer。这样任何下载都只能由被测查询触发。
+    db.upsert_flow_grant(&storage::FlowGrant {
+        node_id: provider_transport.node_id().0.to_vec(),
+        queue_sequence: 7,
+        pairing_id: "epoch-current".into(),
+        lease_token: "lease-current".into(),
+        content_hash: hash.to_vec(),
+        file_name: "IMG_0007.jpg".into(),
+        media_type: "image/jpeg".into(),
+        provider: provider_transport.local_addr().to_string(),
+        state: storage::FlowGrantState::Active,
+        receipt_id: None,
+        source: "auto".into(),
+        source_kind: Some("folder".into()),
+        source_album: Some("Clips".into()),
+        capture_at_ms: 1_700_000_000_123,
+        pair_group_id: None,
+        pair_role: None,
+        pair_kind: None,
+        pair_primary_hash: None,
+    })
+    .await
+    .unwrap();
 
     // Unknown epoch vs superseded lease: neither status starts a fetch.
     for (epoch, lease, expected) in [
