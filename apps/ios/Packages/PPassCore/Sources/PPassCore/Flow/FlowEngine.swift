@@ -28,6 +28,7 @@ public actor FlowEngine {
     private let monotonic: @Sendable () -> Int64
     /// 每轮结束后（审计 outbox 冲刷等）。
     private let afterCycle: @Sendable () async -> Void
+    private let afterRegularCycle: @Sendable () async -> Void
     /// 单张主图落库 `CONFIRMED` 后的同轮紧跟钩子（#2307：如 iOS Live Photo 配对 `.MOV` 随主流程直传；为 nil 时不触发）。
     private let onOrderConfirmed: (@Sendable (ConfirmedPrimaryItem) async -> Void)?
     /// 桌面宣布了新的配对代号（同一台桌面重新配对）：持久化它。
@@ -265,6 +266,7 @@ public actor FlowEngine {
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         monotonic: @escaping @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
         afterCycle: @escaping @Sendable () async -> Void,
+        afterRegularCycle: @escaping @Sendable () async -> Void = {},
         onOrderConfirmed: (@Sendable (ConfirmedPrimaryItem) async -> Void)? = nil,
         onPairingIdAdvertised: @escaping @Sendable (String) -> Void,
         onView: @escaping @Sendable (EngineView) -> Void = { _ in },
@@ -292,6 +294,7 @@ public actor FlowEngine {
         self.clock = clock
         self.monotonic = monotonic
         self.afterCycle = afterCycle
+        self.afterRegularCycle = afterRegularCycle
         self.onOrderConfirmed = onOrderConfirmed
         self.onPairingIdAdvertised = onPairingIdAdvertised
         self.onView = onView
@@ -346,6 +349,9 @@ public actor FlowEngine {
     }
 
     private func onlyProgressDiffers(_ a: EngineView, _ b: EngineView) -> Bool {
+        if a.current?.bytesSent == 0, (b.current?.bytesSent ?? 0) > 0 { return false }
+        if let current = b.current, current.totalBytes > 0, current.bytesSent >= current.totalBytes,
+           (a.current?.bytesSent ?? 0) < current.totalBytes { return false }
         var a2 = a, b2 = b
         a2.current?.bytesSent = 0
         b2.current?.bytesSent = 0
@@ -710,6 +716,7 @@ public actor FlowEngine {
         await refreshPending()
         bump()
         await afterCycle()
+        await afterRegularCycle()
         return result.written
     }
 
@@ -729,19 +736,50 @@ public actor FlowEngine {
         try await retryFailedCapturingCycle().retried
     }
 
-    /// 只在打开明细时查元数据，不在每次字节进度发布时扫描相册。
-    public func syncItems() async throws -> [SyncItem] {
-        guard let pair = pairingId() else { return [] }
+    private struct OpenLedger: Equatable {
+        let pair: String
+        let orders: [Order]
+        let clips: [CompanionOrder]
+    }
+    private var syncCache: (ledger: OpenLedger, items: [SyncItem])?
+    private var syncRevision: UInt64 = 0
+
+    /// 首页和明细共用过滤结果。媒体/范围变更主动失效；纯进度不重新查询相册。
+    public func withSyncCounts(_ base: OrderCounts, refreshMedia: Bool) async throws -> OrderCounts {
+        let items = try await syncItems(refreshMedia: refreshMedia)
+        var states = base.byState
+        for state in OrderState.open { states[state] = 0 }
+        for item in items {
+            let state: OrderState = item.failed ? .failed : (item.uploadingCompanion ? .transferring : .pending)
+            states[state, default: 0] += 1
+        }
+        var result = OrderCounts(byState: states, confirmed: base.confirmed, lastSuccessAt: base.lastSuccessAt,
+                                 missingSourceUnacknowledged: base.missingSourceUnacknowledged,
+                                 missingSourceAcknowledged: base.missingSourceAcknowledged)
+        result.syncSnapshot = items
+        return result
+    }
+
+    public func syncItems(refreshMedia: Bool = true) async throws -> [SyncItem] {
+        guard let pair = pairingId() else { syncCache = nil; return [] }
+        let ledger = OpenLedger(pair: pair, orders: try store.currentInStates(OrderState.open).filter { $0.pairingId == pair },
+                                clips: try store.companionOrders(inStates: CompanionOrderState.open).filter { $0.pairingId == pair })
+        if !refreshMedia, let cache = syncCache, cache.ledger == ledger { return cache.items }
+        syncRevision &+= 1
+        let revision = syncRevision
+        syncCache = nil
         var items: [SyncItem] = []
-        for order in try store.currentInStates(OrderState.open) where order.pairingId == pair {
+        for order in ledger.orders {
             if let item = try await syncItem(order, clip: nil) { items.append(item) }
         }
-        for clip in try store.companionOrders(inStates: CompanionOrderState.open) where clip.pairingId == pair {
+        for clip in ledger.clips {
             guard let order = try store.currentForMedia(clip.mediaId), order.pairingId == pair,
                   order.state == .confirmed, order.contentHash == clip.primaryHash else { continue }
             if let item = try await syncItem(order, clip: clip) { items.append(item) }
         }
-        return pairingId() == pair ? items : []
+        guard pairingId() == pair else { return [] }
+        if revision == syncRevision { syncCache = (ledger, items) }
+        return items
     }
 
     private func syncItem(_ order: Order, clip: CompanionOrder?) async throws -> SyncItem? {
@@ -755,7 +793,7 @@ public actor FlowEngine {
             guard try store.companionOrder(clip.id)?.state == clip.state else { return nil }
             // 配对视频与静图不是同一文件；没有视频元数据时绝不用静图尺寸。
             return SyncItem(id: id, mediaId: order.mediaId, fileName: clip.fileName, sizeBytes: nil,
-                            failed: clip.state == .failed, lastError: clip.lastError)
+                            failed: clip.state == .failed, lastError: clip.lastError, uploadingCompanion: clip.state == .uploading)
         }
         return SyncItem(id: id, mediaId: order.mediaId, fileName: order.fileName ?? syncFileName(details.fileName),
                         sizeBytes: details.sizeBytes > 0 ? details.sizeBytes : nil,
@@ -773,7 +811,7 @@ public actor FlowEngine {
         bump()
         guard id.companionId == nil else { return (true, nil) }
         // .retryFailed 会启动整轮兜底对账，把其他未到上限的失败项也重试。
-        return (true, await triggerAndCaptureGeneration(.manual).generation)
+        return (true, await triggerAndCaptureGeneration(.retrySingle).generation)
     }
 
     /// 用户点「重试」并同步捕获对应触发代次，供持续后台任务原子校验短轮次是否已提前结束。
@@ -935,8 +973,11 @@ public actor FlowEngine {
 
     private func drain() async {
         while true {
+            var regular = false
             while !pendingTriggers.isEmpty && !Task.isCancelled {
                 let reasons = pendingTriggers
+                // 合并触发时只要有正常轮次，仍照常补传；纯单条重试只做必要收尾。
+                regular = regular || reasons.contains { $0 != .retrySingle }
                 let restrictedPickedBatches: Set<UInt64>? =
                     (!pendingHasUnconstrainedTrigger && !pendingHandoffPickedBatches.isEmpty)
                     ? pendingHandoffPickedBatches
@@ -968,7 +1009,11 @@ public actor FlowEngine {
                 setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason))
             }
             // 非结构化 Task 不继承取消，保证收尾完成；再检查期间新到达的触发以免丢失。
-            await Task { await self.refreshPending(); await self.afterCycle() }.value
+            await Task { [regular] in
+                await self.refreshPending()
+                await self.afterCycle()
+                if regular { await self.afterRegularCycle() }
+            }.value
             if pendingTriggers.isEmpty || Task.isCancelled { break }
             log("triggers \(pendingTriggers.map(\.rawValue)) arrived while the cycle was finishing; running again")
         }
@@ -1476,7 +1521,6 @@ public actor FlowEngine {
         let request = DeliveryRequest(orderId: resolvedItem.queueSequence, pairingId: pid, importHandle: handle, details: details, source: "picked")
         let sent = SentBytes()
         return try await withHeldImport(handle) {
-            self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: resolvedItem.fileName, bytesSent: 0, totalBytes: size), processingPicked: true))
             let attempt = try await self.deliverWithRetries(request, round: round, isPicked: true, observed: sent)
             let outcome: DeliveryOutcome
             switch attempt {
@@ -1744,7 +1788,12 @@ public actor FlowEngine {
     private final class SentBytes: @unchecked Sendable {
         private let lock = NSLock()
         private var value: Int64 = 0
-        func record(_ bytes: Int64) { lock.lock(); value = Swift.max(value, bytes); lock.unlock() }
+        private var active: UInt64?
+        func setAttempt(_ generation: UInt64?) { lock.lock(); active = generation; lock.unlock() }
+        func record(_ bytes: Int64, generation: UInt64) {
+            lock.lock(); defer { lock.unlock() }
+            if active == generation { value = Swift.max(value, bytes) }
+        }
         var max: Int64 { lock.lock(); defer { lock.unlock() }; return value }
     }
 
@@ -1773,14 +1822,7 @@ public actor FlowEngine {
         let hash = handle.contentHash
         let request = DeliveryRequest(orderId: order.id, pairingId: pairingId, importHandle: handle, details: details)
         let sent = SentBytes()
-        setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
         let attempt = try await deliverWithRetries(request, round: round, observed: sent)
-        // 回执已到或交付已终止，不能在等伴随视频时继续显示主图保存中。
-        if status.current?.orderId == order.id {
-            var next = status
-            next.current = nil
-            setStatus(next)
-        }
         let outcome: DeliveryOutcome
         switch attempt {
         case let .outcome(value): outcome = value
@@ -1911,13 +1953,26 @@ public actor FlowEngine {
         }
     }
 
+    private var attemptGeneration: UInt64 = 0
+
     private func deliverOnce(_ request: DeliveryRequest, observed: SentBytes? = nil) async throws -> DeliveryOutcome {
-        let lease = self.lease
+        attemptGeneration &+= 1
+        let generation = attemptGeneration
+        observed?.setAttempt(generation)
+        let current = CurrentItem(orderId: request.orderId, fileName: request.details.fileName,
+                                  bytesSent: 0, totalBytes: request.details.sizeBytes)
+        setStatus(LoopStatus(phase: .running, current: current, processingPicked: request.source == "picked"))
+        defer {
+            observed?.setAttempt(nil)
+            attemptGeneration &+= 1
+            var next = status
+            next.current = nil
+            setStatus(next)
+        }
         do {
             let outcome = try await delivery.deliver(request) { [weak self] bytes in
-                observed?.record(bytes)
-                lease.renew()
-                Task { await self?.progressed(request.orderId, bytes) }
+                observed?.record(bytes, generation: generation)
+                Task { await self?.progressed(generation, bytes) }
             }
             try Task.checkCancellation()
             return outcome
@@ -1965,8 +2020,10 @@ public actor FlowEngine {
         setStatus(s)
     }
 
-    private func progressed(_ orderId: Int64, _ bytes: Int64) {
-        guard var current = status.current, current.orderId == orderId, bytes > current.bytesSent else { return }
+    private func progressed(_ generation: UInt64, _ bytes: Int64) {
+        guard attemptGeneration == generation, var current = status.current else { return }
+        lease.renew()
+        guard bytes > current.bytesSent else { return }
         current.bytesSent = bytes
         var s = status
         s.current = current

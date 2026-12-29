@@ -729,32 +729,6 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
 
     // MARK: UI 读口径
 
-    /// 首页只对当前配对的开放订单计数；配对视频不重复计入已备份的照片数。
-    public func withSyncCounts(_ base: OrderCounts, pairingId: String?) throws -> OrderCounts {
-        var states = base.byState
-        for state in OrderState.open { states[state] = 0 }
-        if let pairingId {
-            try locked {
-                try db.query("""
-                    SELECT state, COUNT(*) FROM (
-                        SELECT o.state FROM orders o WHERE o.pairing_id = ? AND \(Self.isCurrent)
-                            AND o.state IN ('FAILED','PENDING','TRANSFERRING')
-                        UNION ALL
-                        SELECT CASE c.state WHEN 'failed' THEN 'FAILED' WHEN 'uploading' THEN 'TRANSFERRING' ELSE 'PENDING' END
-                        FROM companion_orders c JOIN orders o ON o.media_id = c.media_id AND o.content_hash = c.primary_hash
-                        WHERE c.pairing_id = ? AND o.pairing_id = c.pairing_id AND \(Self.isCurrent) AND o.state = 'CONFIRMED'
-                            AND c.state IN ('failed','pending','uploading')
-                    ) GROUP BY state
-                    """, [.text(pairingId), .text(pairingId)]) { row in
-                    if let state = OrderState(rawValue: row.text(0)) { states[state] = row.int(1) }
-                }
-            }
-        }
-        return OrderCounts(byState: states, confirmed: base.confirmed, lastSuccessAt: base.lastSuccessAt,
-                           missingSourceUnacknowledged: base.missingSourceUnacknowledged,
-                           missingSourceAcknowledged: base.missingSourceAcknowledged)
-    }
-
     public func countCurrentByState(bucketIds: Set<String>?) throws -> [OrderState: Int64] {
         if let b = bucketIds, b.isEmpty { return [:] }
         let (f, a) = bucketFilter("o.bucket_id", bucketIds)

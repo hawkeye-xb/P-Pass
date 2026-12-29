@@ -4524,6 +4524,50 @@ final class LivePhotoAndVideoTests: XCTestCase {
             let oldHash = String(format: "a%063d", idx)
             XCTAssertEqual(try store.companionOrder(mediaId: oldId, primaryHash: oldHash)?.state, .pending, "蜂窝下绝不允许偷跑存量老图回填")
         }
+
+        // #2508：真实订单与回填器，静图重试不得顺带恢复另一张图失败的 MOV。
+        let sibling = try XCTUnwrap(store.companionOrder(mediaId: "new-live-01", primaryHash: hashMap["new-live-01"]!))
+        try store.transitionCompanionOrder(sibling.id, expected: [.confirmed], to: .failed)
+        let single = try store.insert(NewOrder(mediaId: "single", sourceVersion: "v1", bucketId: "cam", contentHash: nil,
+            state: .failed, pairingId: "pair-2307"))
+        mediaSource.addPhoto(mediaId: "single", seq: 12)
+        let retryEngine = FlowEngine(store: store, media: mediaSource, importer: DeterministicImporter(hashByMediaId: hashMap),
+            delivery: primaryDelivery, probe: StaticReachableProbe(), presence: EmptyPresence(), lease: executionLease,
+            scheduler: NoopWakeScheduler(), control: flowControl, conditions: { Conditions() }, inScope: { $0 == "cam" },
+            pairingId: { "pair-2307" }, logger: NoopLogger(), afterCycle: {},
+            afterRegularCycle: { _ = await coordinator.runIfAllowed(isForeground: true) },
+            onPairingIdAdvertised: { _ in })
+        await retryEngine.start()
+        let choices = try await retryEngine.syncItems()
+        let choice = try XCTUnwrap(choices.first { $0.id.orderId == single.id })
+        let retry = try await retryEngine.retrySyncItem(choice.id)
+        XCTAssertTrue(retry.accepted)
+        await retryEngine.awaitIdle()
+        XCTAssertEqual(try store.get(single.id)?.state, .confirmed)
+        XCTAssertEqual(try store.companionOrder(sibling.id)?.state, .failed)
+        await retryEngine.trigger(.manual)
+        await retryEngine.awaitIdle()
+        XCTAssertEqual(try store.companionOrder(sibling.id)?.state, .confirmed)
+
+        let edited = try store.insert(NewOrder(mediaId: "single", sourceVersion: "old", bucketId: "cam", contentHash: nil,
+            state: .failed, pairingId: "pair-2307"))
+        let base = try OrderCounts.read(from: store, missingSourceAckAt: 0, nowMs: 1)
+        let counts = try await retryEngine.withSyncCounts(base, refreshMedia: true)
+        XCTAssertEqual(counts.byState[.failed], 0, "原图已编辑但新订单未建，摘要不得报旧版失败")
+        let filtered = try await retryEngine.syncItems()
+        XCTAssertFalse(filtered.contains { $0.id.orderId == edited.id })
+        let mov = try store.upsertCompanionOrder(NewCompanionOrder(mediaId: retryId, primaryHash: retryHash,
+            pairingId: "pair-2307"))
+        try store.transitionCompanionOrder(mov.id, expected: [.confirmed], to: .pending)
+        L.apply(.zh)
+        defer { L.reset() }
+        for (state, expected) in [(CompanionOrderState.pending, "等待发送"), (.uploading, "发送中")] {
+            try store.transitionCompanionOrder(mov.id, expected: [.pending], to: state)
+            let items = try await retryEngine.syncItems()
+            let item = try XCTUnwrap(items.first { $0.id.companionId == mov.id })
+            XCTAssertEqual(SyncRow(item, view: nil).status, expected)
+        }
+
     }
 
     func test_live_photo_backfill_consumes_newest_to_oldest_on_wifi_only_and_never_wedges_on_oldest() async throws {

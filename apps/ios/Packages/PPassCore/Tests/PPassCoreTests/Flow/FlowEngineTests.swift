@@ -119,6 +119,61 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(try reopened.companionOrder(clip.id)?.confirmedAt, rig.clock.now)
     }
 
+    func test2508ProgressBelongsToOneAttempt() async throws {
+        let rig = try Rig()
+        var p = rig.photo(1, generation: 1)
+        p.size = 2
+        rig.media.put(p)
+        rig.delivery.reportsBytes.set(false)
+        rig.delivery.script.set([{ _ in .pathFailure("lost") }, { _ in .itemFailure("bad") }])
+        let engine = rig.engine!
+        let delivery = rig.delivery
+        defer { delivery.progress.set { _, _ in }; rig.sleepHook.set(nil) }
+        rig.sleepHook.set { _ in
+            let current = await engine.view.current
+            XCTAssertNil(current, "退避中不能保留上次发送的满进度")
+        }
+        delivery.progress.set { _, progress in
+            let callbacks = delivery.callbacks.get()
+            let current = await engine.view.current
+            XCTAssertEqual(current?.bytesSent, 0)
+            if callbacks.count > 1 { callbacks[0](2) }
+            progress(1)
+            await eventually("新尝试能接受 1/2", timeout: 1) { await engine.view.current?.bytesSent == 1 }
+            progress(2)
+            await eventually("满进度", timeout: 1) { await engine.view.current?.bytesSent == 2 }
+        }
+        await rig.start()
+        await rig.trigger(.appForeground)
+        XCTAssertEqual(delivery.callbacks.get().count, 3)
+        XCTAssertEqual(rig.views.get().compactMap { $0.current?.bytesSent }, [0, 1, 2, 0, 1, 2, 0, 1, 2])
+        XCTAssertEqual(try rig.state(1), .confirmed)
+    }
+
+    func test2508SummaryRevalidatesOnMediaChangeButNotByteProgress() async throws {
+        let rig = try Rig()
+        var photo = rig.photo(1, generation: 1)
+        try rig.order(photo, .failed)
+        let base = try OrderCounts.read(from: rig.store, missingSourceAckAt: 0, nowMs: 1)
+        let initial = try await rig.engine.withSyncCounts(base, refreshMedia: true)
+        XCTAssertEqual(initial.byState[.failed], 1)
+        rig.media.lookupThrows.set(CocoaError(.fileReadUnknown))
+        for _ in 0..<100 {
+            let tick = try await rig.engine.withSyncCounts(base, refreshMedia: false)
+            XCTAssertEqual(tick, initial)
+        }
+        rig.media.lookupThrows.set(nil)
+        rig.media.scope = []
+        let hidden = try await rig.engine.withSyncCounts(base, refreshMedia: true)
+        XCTAssertEqual(hidden.byState[.failed], 0)
+        rig.media.scope = nil
+        photo.modified += 1
+        rig.media.put(photo)
+        let edited = try await rig.engine.withSyncCounts(base, refreshMedia: true)
+        XCTAssertEqual(edited.byState[.failed], 0)
+        XCTAssertEqual(edited.syncSnapshot, [])
+    }
+
     // MARK: 取件优先级
 
     // 固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试）。

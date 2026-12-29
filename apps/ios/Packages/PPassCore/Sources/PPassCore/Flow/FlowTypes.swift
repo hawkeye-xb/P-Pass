@@ -113,6 +113,7 @@ public enum TriggerReason: String, CaseIterable, Sendable {
     case retryFailed = "RETRY_FAILED"
     case restoreSkipped = "RESTORE_SKIPPED"
     case manual = "MANUAL"
+    case retrySingle = "RETRY_SINGLE"
     /// App 在前台时照片库变了：人在场，不查后台开关。
     case foregroundMediaChange = "FOREGROUND_MEDIA_CHANGE"
     /// 等待中（桌面不可达）时前台心跳又连上了桌面。
@@ -123,7 +124,7 @@ public enum TriggerReason: String, CaseIterable, Sendable {
     /// 人在场（打开 App、改范围、点继续、手动）——不查后台开关、不查电量。仅 Wi‑Fi 对所有触发都生效。
     public var userPresent: Bool {
         switch self {
-        case .appForeground, .scopeAdded, .pairingRepaired, .userContinue, .retryFailed, .restoreSkipped, .manual, .foregroundMediaChange, .desktopReachable, .pickedAdded:
+        case .appForeground, .scopeAdded, .pairingRepaired, .userContinue, .retryFailed, .restoreSkipped, .manual, .retrySingle, .foregroundMediaChange, .desktopReachable, .pickedAdded:
             return true
         default:
             return false
@@ -631,4 +632,5 @@ public struct SyncItem: Identifiable, Equatable, Sendable {
     public let sizeBytes: Int64?
     public let failed: Bool
     public let lastError: SyncFailure?
+    public var uploadingCompanion = false
 }

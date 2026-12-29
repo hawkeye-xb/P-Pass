@@ -10,6 +10,7 @@ public protocol OrderCountReading: AnyObject, Sendable {
 
 public struct OrderCounts: Equatable, Sendable {
     public let byState: [OrderState: Int64]
+    public var syncSnapshot: [SyncItem]?
     public let confirmed: Int64
     public let lastSuccessAt: Int64
     public let missingSourceUnacknowledged: Int64

@@ -356,6 +356,7 @@ final class FakeDelivery: ItemDelivery, @unchecked Sendable {
     let hold = HoldGate(false)
     /// 默认 true：传输时回报字节进度。false = 桌面按哈希判重已有，offer 直接给完成、一个字节没发。
     let reportsBytes = Locked(true)
+    let callbacks = Locked<[@Sendable (Int64) -> Void]>([])
     let onStart = Locked<(DeliveryRequest) -> Void>({ _ in })
     /// 结局之前的进度回调脚本。
     let progress = Locked<(DeliveryRequest, (Int64) -> Void) async -> Void>({ _, _ in })
@@ -375,6 +376,7 @@ final class FakeDelivery: ItemDelivery, @unchecked Sendable {
 
     func deliver(_ request: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
         requests.update { $0.append(request) }
+        callbacks.update { $0.append(onProgress) }
         onStart.get()(request)
         do {
             try await hold.waitIfHeld()

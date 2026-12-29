@@ -706,9 +706,10 @@ private struct SyncDetailsScreen: View {
                 if !Task.isCancelled { items = snapshot }
             } catch { if !Task.isCancelled { failed = true } }
         }
-        .onChange(of: app.facts.unfinished) { _ in revision += 1 }
-        .onChange(of: app.facts.failed) { _ in revision += 1 }
-        .onChange(of: app.facts.view?.currentOrderId) { _ in revision += 1 }
+        .onChange(of: app.facts.syncSnapshot) { snapshot in
+            items = snapshot
+            failed = snapshot == nil
+        }
         .refreshable { revision += 1 }
     }
 }
