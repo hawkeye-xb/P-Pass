@@ -321,57 +321,55 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
 
     private static func openAndMigrate(_ path: String) throws -> SQLiteDatabase {
         let db = try SQLiteDatabase(path: path)
-        // 第一次真正读文件在这里：坏文件会在这一步报 NOTADB / CORRUPT。
-        var version: Int64 = 0
-        try db.query("PRAGMA user_version") { version = $0.int(0) }
         try db.exec("PRAGMA journal_mode=WAL")
         try db.exec("PRAGMA foreign_keys=OFF")
-        if version == 3 || version == 4 {
-            // 沿用 v3/v4 → v5：只补冷却、origin 与索引，保留订单及序号。
-            try db.exec("BEGIN IMMEDIATE")
-            do {
-                try db.exec("ALTER TABLE orders ADD COLUMN next_retry_at_ms INTEGER NOT NULL DEFAULT 0")
-                try db.exec("ALTER TABLE orders ADD COLUMN change_retries INTEGER NOT NULL DEFAULT 0")
-                var hasOrigin = false
-                try db.query("PRAGMA table_info(companion_orders)") {
-                    if $0.text(1) == "origin" { hasOrigin = true }
-                }
-                if !hasOrigin {
-                    try db.exec(
-                        "ALTER TABLE companion_orders ADD COLUMN origin TEXT NOT NULL DEFAULT 'backfill' CHECK (origin IN (\(allCompanionOrigins)))"
-                    )
-                }
-                try db.exec("DROP INDEX IF EXISTS companion_orders_state")
-                try db.exec("CREATE INDEX IF NOT EXISTS companion_orders_state ON companion_orders (state, origin, id)")
-                try db.exec("CREATE INDEX IF NOT EXISTS companion_orders_media ON companion_orders (media_id, id)")
-                try db.exec("PRAGMA user_version = \(schemaVersion)")
-                try db.exec("COMMIT")
-            } catch {
-                try? db.exec("ROLLBACK")
-                throw error
+        try db.exec("BEGIN IMMEDIATE")
+        do {
+            var version: Int64 = 0
+            try db.query("PRAGMA user_version") { version = $0.int(0) }
+            guard version <= schemaVersion else {
+                throw SQLiteError(code: SQLITE_ERROR, message: "unsupported newer ledger version: \(version)")
             }
-        } else if version != schemaVersion {
-            // 不认识的版本（含 0 = 新库 / v1 / v2）：删表重建。
-            try db.exec("BEGIN IMMEDIATE")
-            do {
-                for t in tables { try db.exec("DROP TABLE IF EXISTS \(t)") }
-                for sql in schema { try db.exec(sql) }
-                try db.exec("PRAGMA user_version = \(schemaVersion)")
-                try db.exec("COMMIT")
-            } catch {
-                try? db.exec("ROLLBACK")
-                throw error
+            if version >= 3 {
+                // 同为 v5 的库也可能只有冷却列，不能只凭版本号决定是否补列。
+                try completeOrderColumns(db)
+            } else if version != 0 {
+                // 沿用 v1/v2 的旧版初始化约定。
+                for table in tables { try db.exec("DROP TABLE IF EXISTS \(table)") }
             }
-        }
-        // #2508 仅新库建列；旧开发库不迁移，不把不兼容错判为损坏并删除。
-        for table in ["orders", "companion_orders"] {
-            var columns = Set<String>()
-            try db.query("PRAGMA table_info(\(table))") { columns.insert($0.text(1)) }
-            guard columns.isSuperset(of: ["file_name", "last_error", "confirmed_at"]) else {
-                throw SQLiteError(code: SQLITE_SCHEMA, message: "incompatible development ledger: \(table)")
-            }
+            // 新旧库共用 IF NOT EXISTS 定义，补齐缺失的索引而不重建已有表。
+            for sql in schema { try db.exec(sql) }
+            if version != schemaVersion { try db.exec("PRAGMA user_version = \(schemaVersion)") }
+            try db.exec("COMMIT")
+        } catch {
+            try? db.exec("ROLLBACK")
+            throw error
         }
         return db
+    }
+
+    private static func completeOrderColumns(_ db: SQLiteDatabase) throws {
+        let display = [("file_name", "TEXT"), ("last_error", "TEXT"), ("confirmed_at", "INTEGER")]
+        func addMissing(_ table: String, _ definitions: [(String, String)]) throws {
+            var columns = Set<String>()
+            try db.query("PRAGMA table_info(\(table))") { columns.insert($0.text(1).lowercased()) }
+            for (name, definition) in definitions where !columns.contains(name) {
+                try db.exec("ALTER TABLE \(table) ADD COLUMN \(name) \(definition)")
+            }
+        }
+        try addMissing("orders", display + [
+            ("next_retry_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("change_retries", "INTEGER NOT NULL DEFAULT 0"),
+        ])
+        try addMissing("companion_orders", display + [
+            ("origin", "TEXT NOT NULL DEFAULT 'backfill' CHECK (origin IN (\(allCompanionOrigins)))"),
+        ])
+        // v3 同名索引不含 origin；仅在实际列序不符时替换。
+        var index: [String] = []
+        try db.query("PRAGMA index_info(companion_orders_state)") { index.append($0.text(2)) }
+        if !index.isEmpty && index != ["state", "origin", "id"] {
+            try db.exec("DROP INDEX companion_orders_state")
+        }
     }
 
     public func close() { db.close() }

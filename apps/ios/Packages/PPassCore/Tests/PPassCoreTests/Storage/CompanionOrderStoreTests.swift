@@ -237,10 +237,7 @@ final class CompanionOrderStoreTests: XCTestCase {
         XCTAssertEqual(fresh.origin, .live)
     }
 
-    /// PR #2316 #1A（CodeRabbit Major #3）：v3→v4 必须执行 SQLite 原地迁移，
-    /// 完整保留现有 `orders`、`companion_orders`、`meta`、游标与 `sqlite_sequence`（绝不重置 seq 撞 `grant_conflict`）。
-    func testSchemaV3MigratesInPlaceToV4PreservingOrdersSequenceAndCompanionRows() throws {
-        let v3Dir = TempDir("migrate-v3-to-v4")
+    private func seedLegacy(_ v3Dir: TempDir, version: Int) throws {
         let v3Path = v3Dir.file(SQLiteOrderStore.fileName).path
         var rawDb: OpaquePointer?
         XCTAssertEqual(sqlite3_open(v3Path, &rawDb), SQLITE_OK)
@@ -313,20 +310,63 @@ final class CompanionOrderStoreTests: XCTestCase {
         }
         sqlite3_close(rawDb)
 
-        // #2508 不迁移展示列：旧开发库明确拒开，重复打开也不能误判为损坏并清空。
-        for _ in 0..<2 {
-            XCTAssertThrowsError(try SQLiteOrderStore(directory: v3Dir.url, clock: clock.function)) { error in
-                XCTAssertEqual((error as? SQLiteError)?.code, SQLITE_SCHEMA)
-            }
+        let db = try SQLiteDatabase(path: v3Path)
+        defer { db.close() }
+        if version >= 4 {
+            try db.exec("ALTER TABLE companion_orders ADD COLUMN origin TEXT NOT NULL DEFAULT 'backfill'")
+            try db.exec("UPDATE companion_orders SET origin='live' WHERE id=5001")
         }
-        // 仅在测试夹具中补列，继续核验既有 v3→v4 的所有数据保留契约。
-        let fixture = try SQLiteDatabase(path: v3Path)
-        for table in ["orders", "companion_orders"] {
-            for column in ["file_name TEXT", "last_error TEXT", "confirmed_at INTEGER"] {
-                try fixture.exec("ALTER TABLE \(table) ADD COLUMN \(column)")
-            }
+        if version >= 5 {
+            try db.exec("ALTER TABLE orders ADD COLUMN next_retry_at_ms INTEGER NOT NULL DEFAULT 0")
+            try db.exec("ALTER TABLE orders ADD COLUMN change_retries INTEGER NOT NULL DEFAULT 0")
+            try db.exec("UPDATE orders SET next_retry_at_ms=999, change_retries=2")
         }
+        try db.exec("PRAGMA user_version = \(version)")
+    }
+
+    func testLegacyV3() throws { try verifyUpgrade(3) }
+    func testLegacyV4() throws { try verifyUpgrade(4) }
+    func testLegacyV5() throws { try verifyUpgrade(5) }
+
+    func testLegacyRollbackOnSecondTableAlterFailure() throws {
+        try seedLegacy(tmp, version: 4)
+        let path = tmp.file(SQLiteOrderStore.fileName).path
+        let fixture = try SQLiteDatabase(path: path)
+        // 虚拟列不出现在 table_info 中，但同名 ADD COLUMN 仍会触发 SQLite 的真实错误。
+        try fixture.exec("ALTER TABLE companion_orders ADD COLUMN last_error TEXT GENERATED ALWAYS AS (NULL) VIRTUAL")
         fixture.close()
+        XCTAssertThrowsError(try newStore()) { error in
+            XCTAssertTrue(String(describing: error).contains("duplicate column name"), "\(error)")
+        }
+        let db = try SQLiteDatabase(path: path)
+        defer { db.close() }
+        var version: Int64 = 0
+        try db.query("PRAGMA user_version") { version = $0.int(0) }
+        XCTAssertEqual(version, 4)
+        for table in ["orders", "companion_orders"] {
+            var columns = Set<String>()
+            try db.query("PRAGMA table_info(\(table))") { columns.insert($0.text(1)) }
+            XCTAssertTrue(columns.isDisjoint(with: ["next_retry_at_ms", "change_retries", "file_name", "last_error", "confirmed_at"]))
+        }
+        var hashes: [String] = []
+        try db.query("SELECT content_hash FROM orders WHERE id=42000 UNION ALL SELECT primary_hash FROM companion_orders ORDER BY 1") { hashes.append($0.text(0)) }
+        XCTAssertEqual(hashes, ["h-v3-still", "ph-v3-confirmed", "ph-v3-pending"])
+    }
+
+    private func verifyUpgrade(_ version: Int) throws {
+        let v3Dir = TempDir("legacy-v\(version)")
+        try seedLegacy(v3Dir, version: version)
+        let first = try SQLiteOrderStore(directory: v3Dir.url, clock: clock.function)
+        XCTAssertFalse(first.recoveredFromCorruption)
+        first.close()
+        let check = try SQLiteDatabase(path: first.path)
+        var index: [String] = []
+        try check.query("PRAGMA index_info(companion_orders_state)") { index.append($0.text(2)) }
+        XCTAssertEqual(index, ["state", "origin", "id"])
+        var upgraded: Int64 = 0
+        try check.query("PRAGMA user_version") { upgraded = $0.int(0) }
+        XCTAssertEqual(upgraded, SQLiteOrderStore.schemaVersion)
+        check.close()
         let store = try SQLiteOrderStore(directory: v3Dir.url, clock: clock.function)
         defer { store.close() }
 
@@ -359,7 +399,15 @@ final class CompanionOrderStoreTests: XCTestCase {
         let oldConfirmed = try XCTUnwrap(store.companionOrder(5_001))
         XCTAssertEqual(oldConfirmed.state, .confirmed)
         XCTAssertEqual(oldConfirmed.companionHash, "mov-v3")
-        XCTAssertEqual(oldConfirmed.origin, .backfill)
+        XCTAssertEqual(oldConfirmed.origin, version >= 4 ? .live : .backfill)
+        XCTAssertNil(existingOrder.fileName)
+        XCTAssertNil(existingOrder.lastError)
+        XCTAssertNil(existingOrder.confirmedAt)
+        XCTAssertNil(oldConfirmed.fileName)
+        XCTAssertNil(oldConfirmed.lastError)
+        XCTAssertNil(oldConfirmed.confirmedAt)
+        XCTAssertEqual(existingOrder.nextRetryAtMs, version >= 5 ? 999 : 0)
+        XCTAssertEqual(existingOrder.changeRetries, version >= 5 ? 2 : 0)
 
         let newLive = try store.upsertCompanionOrder(
             NewCompanionOrder(mediaId: "v4-live", primaryHash: "ph-v4-live", pairingId: "pair-v3", origin: .live)
