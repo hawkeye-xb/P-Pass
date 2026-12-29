@@ -59,6 +59,8 @@ internal class FlowEngine(
     private val conditions: () -> Conditions,
     /** 备份范围 = 相册 + 开始时间。 */
     private val inScope: (bucketId: Long, dateAddedSec: Long, mediaId: Long) -> Boolean,
+    /** 不查询单项素材的当前选择快照，供摘要与明细先过滤未选来源。 */
+    private val syncScope: () -> com.hawkeyexb.ppass.backup.BackupScope?,
     /** 当前配对 id；null = 未配对。 */
     private val pairingId: () -> PairingId?,
     /** 单写者 scope。 */
@@ -367,13 +369,17 @@ internal class FlowEngine(
     /** 首页和明细共用同一批有效订单，由 IO 线程增量读取元数据；查库期间换配对则丢弃快照。 */
     fun syncDetails(index: SyncRowIndex = SyncRowIndex()): List<SyncRow> {
         val pid = pairingId() ?: return emptyList()
-        val rows = index.project(store.currentInStates(OPEN), pid.value, inScope, media::lookup)
+        val selected = syncScope() ?: return emptyList()
+        val rows = index.project(store.currentInStates(OPEN), pid.value, selected, media::lookup)
         return if (pid == pairingId()) rows else emptyList()
     }
 
     /** IO 返回后在同一写者上复核；不以文件名或列表位置认领订单。 */
     fun retryOne(key: RetryKey): Deferred<Boolean> = scope.async {
         if (pairingId()?.value != key.pairingId) return@async false
+        val candidate = store.currentForMedia(key.mediaId) ?: return@async false
+        if (candidate.retryKey() != key || candidate.state != OrderState.FAILED) return@async false
+        if (syncScope()?.buckets?.contains(candidate.bucketId) != true) return@async false
         val snapshot = withContext(io) { media.lookup(key.mediaId)?.snapshot } ?: return@async false
         if (snapshot.mediaId != key.mediaId || snapshot.sourceVersion != key.sourceVersion || !inScope(snapshot.bucketId, snapshot.dateAddedSec, key.mediaId)) return@async false
         val row = store.currentForMedia(key.mediaId) ?: return@async false

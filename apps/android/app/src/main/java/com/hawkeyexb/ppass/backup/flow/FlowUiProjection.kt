@@ -71,8 +71,10 @@ data class FlowProjection(
             scopeTimeOf: ScopeTimeOf? = null,
             details: List<SyncRow>? = null,
         ): FlowProjection {
-            val scoped = store.countCurrentByState(bucketIds, sinceSec, scopeTimeOf)
-            val all = if (bucketIds == null && sinceSec == null) scoped else store.countCurrentByState(null)
+            // 已有明细时不再用计数查询重读开放项，避免失权来源破坏其他来源的摘要。
+            val scoped = if (details == null) store.countCurrentByState(bucketIds, sinceSec, scopeTimeOf) else emptyMap()
+            val skipped = if (details == null) scoped[OrderState.SKIPPED_BY_USER] ?: 0L
+                else store.countSkipped(bucketIds, sinceSec, scopeTimeOf)
             val ackAt = control.missingSourceAckAt()
             return FlowProjection(
                 view = view,
@@ -85,8 +87,8 @@ data class FlowProjection(
                 missingSourceUnacknowledged = store.countSourceMissingSkipped(afterMs = ackAt),
                 missingSourceAcknowledged = if (ackAt > 0) store.countSourceMissingSkipped(afterMs = 0L, upToMs = ackAt) else 0L,
                 fgsBlock = control.fgsBlock(),
-                skippedByUser = scoped[OrderState.SKIPPED_BY_USER] ?: 0L,
-                skippedByUserTotal = all[OrderState.SKIPPED_BY_USER] ?: 0L,
+                skippedByUser = skipped,
+                skippedByUserTotal = if (bucketIds == null && sinceSec == null) skipped else store.countSkipped(),
             )
         }
 

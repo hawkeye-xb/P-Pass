@@ -377,6 +377,7 @@ internal class Rig(
         scheduler = wakes ?: scheduler,
         control = control,
         conditions = { conditionsHook?.invoke() ?: conditions },
+        syncScope = { com.hawkeyexb.ppass.backup.BackupScope(media.scope.orEmpty() + inScopeBuckets, media.since) },
         inScope = { bucket, added, mediaId ->
             if (inScopeOverride != null) {
                 inScopeOverride(bucket, added)

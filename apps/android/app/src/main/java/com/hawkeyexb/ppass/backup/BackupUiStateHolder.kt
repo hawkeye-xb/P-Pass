@@ -206,6 +206,7 @@ class BackupUiStateHolder internal constructor(
     private val refreshPending = AtomicBoolean(false)
     private val pendingRefresh = AtomicBoolean(false)
     private val pendingRecount = AtomicBoolean(false)
+    private val pendingDetailCheck = AtomicBoolean(false)
     @Volatile private var foregroundActive = false
     @Volatile private var inScopeTotal: Long? = null
     @Volatile private var existingBuckets: Set<Long>? = null
@@ -387,6 +388,12 @@ class BackupUiStateHolder internal constructor(
         }
     }
 
+    /** SAF 没有相册变更通知。打开明细时复核开放项，不重新扫描相册。 */
+    internal fun refreshSyncDetails() {
+        pendingDetailCheck.set(true)
+        scheduleRefresh(recount = false)
+    }
+
     internal fun retryOne(key: RetryKey) = command("retry-one") {
         check(key.pairingId == pairing.pairingId && gateway?.retryOne(key) == true)
     }
@@ -463,7 +470,7 @@ class BackupUiStateHolder internal constructor(
             total, view,
             onUnreadable = { e -> if (!countsUnreadableLogged) PLog.w(TAG, "home-facts: order counts unreadable", e) },
         ) {
-            if (recount) g.invalidateSyncRows()
+            if (pendingDetailCheck.getAndSet(false) || recount) g.invalidateSyncRows()
             g.facts(bucketIds, total, sinceSec)
         }
         countsUnreadableLogged = !p.countsReadable
@@ -652,6 +659,8 @@ internal fun factsOrUnreadable(
 ): FlowProjection =
     try {
         read().copy(view = view)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
         onUnreadable(e)
         FlowProjection.unreadable(inScopeTotal, view)

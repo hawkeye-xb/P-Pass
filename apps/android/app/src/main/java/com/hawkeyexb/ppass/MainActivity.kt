@@ -1190,6 +1190,7 @@ fun PPassApp() {
                         syncRows = holder.projection.value?.details,
                         syncCurrent = holder.projection.value?.current,
                         syncFailed = holder.projection.value?.failed ?: 0,
+                        onOpenSyncDetails = holder::refreshSyncDetails,
                         onRetryOne = holder::retryOne,
                         cancelRemainingCount = holder.cancelRemainingCount.value,
                         onRequestCancelRemaining = { holder.requestCancelRemaining() },

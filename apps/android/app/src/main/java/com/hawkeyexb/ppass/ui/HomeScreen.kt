@@ -139,6 +139,7 @@ internal fun HomeScreen(
     syncRows: List<SyncRow>? = null,
     syncCurrent: CurrentItem? = null,
     syncFailed: Long = (state as? BackupUiState.Trouble)?.failed ?: 0,
+    onOpenSyncDetails: () -> Unit = {},
     onRetryOne: (RetryKey) -> Unit = {},
     cancelRemainingCount: Long? = null,
     onRequestCancelRemaining: () -> Unit = {},
@@ -536,7 +537,10 @@ internal fun HomeScreen(
         if (syncFailed > 0 && !connection.needsRepair) {
             Spacer(Modifier.height(12.dp))
             Surface(
-                onClick = { detailsOpen = true },
+                onClick = {
+                    onOpenSyncDetails()
+                    detailsOpen = true
+                },
                 color = PPColor.ActBg,
                 shape = RoundedCornerShape(PPSize.RadiusCard),
                 modifier = Modifier.fillMaxWidth(),

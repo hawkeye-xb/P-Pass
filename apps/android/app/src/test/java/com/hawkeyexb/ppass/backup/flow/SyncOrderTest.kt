@@ -1,11 +1,105 @@
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.*
+import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
+import com.hawkeyexb.ppass.backup.factsOrUnreadable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
 class SyncOrderTest {
+    @Test fun deletedFolderItemDisappearsBeforeRescan() = runTest {
+        val folder = FOLDER_ID_FLAG or 71L
+        val rig = Rig(this, inScopeBuckets = setOf(folder))
+        try {
+            val id = FOLDER_ID_FLAG or 4L
+            rig.order(rig.photo(id, 1, bucketId = folder), OrderState.FAILED)
+            val index = SyncRowIndex()
+            assertEquals(1, rig.engine.syncDetails(index).size)
+            rig.media.remove(id)
+            index.invalidate()
+            assertTrue(rig.engine.syncDetails(index).isEmpty())
+            assertEquals(OrderState.FAILED, rig.state(id))
+        } finally { rig.close() }
+    }
+
+    @Test fun unselectedRevokedFolderNeverReadAndAlbumCanRetry() = runTest {
+        val folder = FOLDER_ID_FLAG or 71L
+        val media = FakeMedia()
+        val reads = mutableListOf<Long>()
+        val source = object : MediaSnapshotSource by media {
+            override fun lookup(mediaId: Long): MediaDetails? {
+                reads += mediaId
+                if (mediaId != 1L) throw SourceUnavailableException("private folder")
+                return media.lookup(mediaId)
+            }
+        }
+        val rig = Rig(this, primaryMedia = media, mediaOverride = source)
+        try {
+            val a = rig.order(rig.photo(1, 1), OrderState.FAILED)
+            rig.order(rig.photo(FOLDER_ID_FLAG or 2L, 2, bucketId = folder), OrderState.FAILED)
+            media.since = 0L
+            val rows = rig.engine.syncDetails()
+            assertEquals(listOf(a.id), rows.map { it.key.id })
+            assertTrue(reads.all { it == 1L })
+            assertTrue(rig.engine.retryOne(rows.single().key).await())
+            rig.settle()
+            assertEquals(OrderState.CONFIRMED, rig.state(1))
+        } finally { rig.close() }
+    }
+
+    @Test fun unavailableSelectedSourceIsVisibleButDoesNotBlockAlbum() = runTest {
+        val folder = FOLDER_ID_FLAG or 71L
+        val media = FakeMedia()
+        val source = object : MediaSnapshotSource by media {
+            override fun lookup(mediaId: Long): MediaDetails? {
+                if (mediaId != 1L) throw SourceUnavailableException("private folder")
+                return media.lookup(mediaId)
+            }
+        }
+        val rig = Rig(this, primaryMedia = media, mediaOverride = source, inScopeBuckets = setOf(folder))
+        try {
+            val a = rig.order(rig.photo(1, 1), OrderState.FAILED)
+            rig.order(rig.photo(FOLDER_ID_FLAG or 2L, 2, bucketId = folder), OrderState.FAILED)
+            val rows = rig.engine.syncDetails()
+            assertEquals(listOf(a.id), rows.filter { it.canRetry }.map { it.key.id })
+            assertEquals(com.hawkeyexb.ppass.R.string.state_waiting_source_unavailable, rows.last().status(null))
+            val facts = FlowProjection.facts(rig.store, rig.control, setOf(7L, folder), 2, null,
+                sinceSec = 0, scopeTimeOf = { id, _ -> source.lookup(id)!!.snapshot.dateAddedSec }, details = rows)
+            assertEquals(2L, facts.failed)
+            assertTrue(rig.engine.retryOne(rows.first().key).await())
+            rig.settle()
+            assertEquals(OrderState.CONFIRMED, rig.state(1))
+        } finally { rig.close() }
+    }
+
+    @Test fun movedAndRedatedMediaUseLiveScope() = runTest {
+        val rig = Rig(this)
+        try {
+            val first = rig.photo(1, 1, dateAdded = 0)
+            val second = rig.photo(2, 2, dateAdded = 100)
+            rig.order(first, OrderState.FAILED)
+            rig.order(second, OrderState.FAILED)
+            rig.media.since = 50
+            rig.media.put(first.copy(dateAdded = 100))
+            rig.media.put(second.copy(bucketId = 8))
+            assertEquals(listOf(1L), rig.engine.syncDetails().map { it.key.mediaId })
+            rig.media.put(first.copy(dateAdded = 49))
+            assertTrue(rig.engine.syncDetails().isEmpty())
+        } finally { rig.close() }
+    }
+
+    @Test fun cancellationAndDatabaseErrorsAreNotSourceFailures() {
+        val dbError = IllegalStateException("db locked")
+        var seen: Exception? = null
+        assertFalse(factsOrUnreadable(null, null, { seen = it }) { throw dbError }.countsReadable)
+        assertSame(dbError, seen)
+        assertThrows(CancellationException::class.java) {
+            factsOrUnreadable(null, null, {}) { throw CancellationException() }
+        }
+    }
+
     @Test fun summaryAndDetailsRejectEditedForeignAndOutOfScopeBeforeRescan() = runTest {
         val rig = Rig(this)
         try {
@@ -31,7 +125,7 @@ class SyncOrderTest {
             val photo = rig.photo(1, 1)
             rig.order(photo, OrderState.FAILED)
             var reads = 0
-            fun rows() = index.project(rig.store.currentInStates(setOf(OrderState.FAILED)), "e1", { _, _, _ -> true }) {
+            fun rows() = index.project(rig.store.currentInStates(setOf(OrderState.FAILED)), "e1", com.hawkeyexb.ppass.backup.BackupScope(setOf(7L), null)) {
                 reads++
                 rig.media.lookup(it)
             }

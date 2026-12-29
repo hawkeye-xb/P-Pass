@@ -430,6 +430,7 @@ private fun buildRuntime(app: Context, daemonNodeId: String, pairingId: String, 
                 batteryLow = isBatteryLow(app),
             )
         },
+        syncScope = { if (ruleOn()) effectiveScope() else null },
         inScope = { bucket, added, mediaId ->
             ruleOn() && run {
                 val effective = if (com.hawkeyexb.ppass.backup.folder.isFolderId(bucket)) effectiveScope() else scopeStore.scope()
