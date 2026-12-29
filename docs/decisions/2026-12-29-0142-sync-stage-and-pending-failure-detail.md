@@ -31,7 +31,7 @@ iOS 在 `HomeProjection.swift:343` 复用 `TransferText.isFinishing`，由 `Hero
 
 Android `SqliteOrderStore.kt:34,55,137–147` 沿用 [#2515 逐级迁移](2026-12-28-0142-android-order-store-migrations.md)：保留 v3→v4→v5→v6，追加 v6→v7 三次 `ALTER TABLE orders ADD COLUMN`，不删表。新建库同步更新；异常向外抛，由 `SQLiteOpenHelper` 回滚整链与版本号。旧行缺值保持空。
 
-iOS `OrderStore.swift:215,233` 直接扩展主表和伴随订单表的建表定义，读写映射对齐。尚无对外用户，不写旧库迁移，开发验证用新库。
+iOS `OrderStore.swift:215,233` 同步扩展主表（`orders`）和伴随订单表（`companion_orders`）的建表定义，并在 `openAndMigrate` 事务内对存量 v3/v4/v5 旧库按 `PRAGMA table_info` 幂等执行 `ALTER TABLE ... ADD COLUMN` 补齐缺失列（含 `file_name`、`last_error`、`confirmed_at` 及索引），100% 保留全部历史订单，绝不删表重建，也绝不因缺列抛出 `SQLITE_SCHEMA`（`SQLite(17)`）拒绝打开；异常向外抛并整事务回滚。
 
 ### 只看当前需要处理的文件
 
@@ -55,6 +55,6 @@ iOS `OrderStore.swift:215,233` 直接扩展主表和伴随订单表的建表定�
 | --- | --- | --- |
 | INV-2508-1 | 双端依次输入准备、发送 1/2、发送 2/2 未确认，断言文件名、三段实际文案与进度；0/0 不显示保存中 | 将满进度映射为成功或把未知总量当作已发完 |
 | INV-2508-2 | 双端新库写入并重开，文件名保留，失败码可读、重试后清空，仅成功回执产生确认时间 | 在发送结束时提前写确认时间 |
-| INV-2508-3 | Android 分别从带订单和扫描水位的 v3–v6 升至 v7，核对原数据与空列；中途注入增列失败后重开仍为原版本、原结构和原数据 | 跳过升级步骤或吞掉增列异常 |
+| INV-2508-3 | Android 从带订单和扫描水位的 v3–v6 升至 v7，iOS 从带订单的 v3–v5（缺三列）升至最新，均核对原数据无损保留且不报 `SQLite(17)`；中途注入增列失败后重开仍为原版本、原结构和原数据 | 跳过升级步骤、抛 `incompatible development ledger` 拒绝打开或吞掉增列异常 |
 | INV-2508-4 | 混入同名、跨配对、已取代和已确认项，点击红卡只见当前未完成与失败项的名称、大小和可读状态，无调试串；重试仅命中所选订单 | 按文件名重试或取消配对过滤 |
 | INV-2508-5 | 已确认但电脑文件缺失时，即使明细为空，安全释放仍拒绝删除源文件 | 以非空 `confirmedAt` 跳过实盘复核 |
