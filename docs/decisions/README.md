@@ -53,6 +53,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-12-28 | [对账时区分路径缺失与读取失败，原子提交外部删除（#2481）](2026-12-28-0142-reconcile-io-uncertainty-and-atomic-remove.md) | 已采纳 |
 | 2026-12-28 | [Android 订单账本逐级迁移与整链回滚（#2515）](2026-12-28-0142-android-order-store-migrations.md) | 已采纳 |
 | 2026-12-28 | [备份与流式交付按完整方法名授权（#2485）](2026-12-28-0142-authz-explicit-method-allowlist.md) | 已采纳 |
+| 2026-12-29 | [同步阶段与未完成、失败明细（#2508）](2026-12-29-0142-sync-stage-and-pending-failure-detail.md) | 已采纳 |
 
 ## 写法
 
