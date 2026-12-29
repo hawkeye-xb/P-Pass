@@ -9,18 +9,19 @@ pub mod state;
 
 pub use state::{DaemonEvent, DaemonState};
 
-/// Desktop translation table (English), embedded from `apps/desktop/src/i18n/en.json`.
-/// #1302: the desktop's own copy — every `ui.*` key plus desktop-only diag
-/// variants. The daemon is desktop-side only, so its own lookups use this table.
-pub const I18N_EN: &str = include_str!("../../../apps/desktop/src/i18n/en.json");
-/// Desktop translation table (Chinese), embedded from `apps/desktop/src/i18n/zh.json`.
-pub const I18N_ZH: &str = include_str!("../../../apps/desktop/src/i18n/zh.json");
-/// Cross-end table (English), embedded from `assets/i18n/en.json`: the msg_keys
-/// the daemon puts on the wire, which the phones also bundle (byte-for-byte copies).
-/// Changing it rebuilds every end, so keep it to keys a phone can actually receive.
+/// Desktop-native translation table (English), generated from `i18n/desktop-native/en.json`.
+/// Only contains keys rendered directly by Rust (`src-tauri` tray/dialogs and daemon offline notices).
+pub const I18N_EN: &str = include_str!("../generated/desktop-native/en.json");
+/// Desktop-native translation table (Chinese), generated from `i18n/desktop-native/zh-Hans.json`.
+pub const I18N_ZH: &str = include_str!("../generated/desktop-native/zh.json");
+/// Cross-end protocol table (English), generated from `i18n/protocol/en.json`.
 pub const I18N_SHARED_EN: &str = include_str!("../../../assets/i18n/en.json");
-/// Cross-end table (Chinese), embedded from `assets/i18n/zh.json`.
+/// Cross-end protocol table (Chinese), generated from `i18n/protocol/zh-Hans.json`.
 pub const I18N_SHARED_ZH: &str = include_str!("../../../assets/i18n/zh.json");
+/// Cross-end protocol table (German), generated from `i18n/protocol/de.json`.
+pub const I18N_SHARED_DE: &str = include_str!("../../../assets/i18n/de.json");
+/// Cross-end protocol table (Japanese), generated from `i18n/protocol/ja.json`.
+pub const I18N_SHARED_JA: &str = include_str!("../../../assets/i18n/ja.json");
 
 fn parse_table(name: &str, raw: &str) -> serde_json::Map<String, serde_json::Value> {
     let table: serde_json::Value =
@@ -31,36 +32,44 @@ fn parse_table(name: &str, raw: &str) -> serde_json::Map<String, serde_json::Val
     }
 }
 
-/// Panics if any registered msg_key lacks a translation in either language,
-/// if a key sits in both the desktop and the cross-end table (#1302: each key
-/// has exactly one home, so a release decision by file is unambiguous), or if
-/// a translation file contains keys that are not registered (drift in the
-/// other direction). Intended to be called from tests — including the UI
-/// layers' own test suites when they add keys (T-072).
+/// Panics if any Rust-registered msg_key lacks a translation, if the protocol
+/// tables (`en`/`zh`/`de`/`ja`) drift in key set, if the desktop-native tables
+/// (`en`/`zh`) drift in key set, if a key sits in both protocol and
+/// desktop-native, or if either table contains unregistered keys.
 pub fn assert_all_keys_translated() {
-    for (lang, desktop_raw, shared_raw) in [
-        ("en", I18N_EN, I18N_SHARED_EN),
-        ("zh", I18N_ZH, I18N_SHARED_ZH),
-    ] {
-        let desktop_name = format!("apps/desktop/src/i18n/{lang}.json");
-        let shared_name = format!("assets/i18n/{lang}.json");
-        let desktop = parse_table(&desktop_name, desktop_raw);
-        let shared = parse_table(&shared_name, shared_raw);
+    let shared_tables: Vec<(&str, serde_json::Map<String, serde_json::Value>)> = [
+        ("en", I18N_SHARED_EN),
+        ("zh", I18N_SHARED_ZH),
+        ("de", I18N_SHARED_DE),
+        ("ja", I18N_SHARED_JA),
+    ]
+    .into_iter()
+    .map(|(lang, raw)| {
+        let name = Box::leak(format!("assets/i18n/{lang}.json").into_boxed_str());
+        (&*name, parse_table(name, raw))
+    })
+    .collect();
 
-        for key in shared.keys() {
-            assert!(
-                !desktop.contains_key(key),
-                "{key} is in both {shared_name} and {desktop_name} — keep it in one"
-            );
-        }
-        for key in keys::ALL {
-            let (name, value) = match (shared.get(*key), desktop.get(*key)) {
-                (Some(v), _) => (&shared_name, v),
-                (None, Some(v)) => (&desktop_name, v),
-                (None, None) => {
-                    panic!("msg_key {key} missing from both {shared_name} and {desktop_name}")
-                }
-            };
+    let native_tables: Vec<(&str, serde_json::Map<String, serde_json::Value>)> =
+        [("en", I18N_EN), ("zh", I18N_ZH)]
+            .into_iter()
+            .map(|(lang, raw)| {
+                let name = Box::leak(
+                    format!("crates/diag/generated/desktop-native/{lang}.json").into_boxed_str(),
+                );
+                (&*name, parse_table(name, raw))
+            })
+            .collect();
+
+    let shared_en_keys: std::collections::BTreeSet<&str> =
+        shared_tables[0].1.keys().map(String::as_str).collect();
+    for (name, table) in &shared_tables {
+        let keys: std::collections::BTreeSet<&str> = table.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys, shared_en_keys,
+            "{name} key set drifted from assets/i18n/en.json"
+        );
+        for (key, value) in table {
             let text = value
                 .as_str()
                 .unwrap_or_else(|| panic!("{name} value for {key} must be a string"));
@@ -68,22 +77,54 @@ pub fn assert_all_keys_translated() {
                 !text.trim().is_empty(),
                 "{name} has empty translation for {key}"
             );
+            assert!(
+                keys::ALL.contains(&key.as_str()),
+                "{name} contains unregistered key: {key} (register it in keys.rs)"
+            );
         }
-        for (name, table) in [(&shared_name, &shared), (&desktop_name, &desktop)] {
-            for key in table.keys() {
-                assert!(
-                    keys::ALL.contains(&key.as_str()),
-                    "{name} contains unregistered key: {key} (register it in keys.rs)"
-                );
-            }
+    }
+
+    let native_en_keys: std::collections::BTreeSet<&str> =
+        native_tables[0].1.keys().map(String::as_str).collect();
+    for (name, table) in &native_tables {
+        let keys: std::collections::BTreeSet<&str> = table.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys, native_en_keys,
+            "{name} key set drifted from crates/diag/generated/desktop-native/en.json"
+        );
+        for (key, value) in table {
+            assert!(
+                !shared_en_keys.contains(key.as_str()),
+                "{key} is in both assets/i18n and {name} — keep it in one"
+            );
+            let text = value
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} value for {key} must be a string"));
+            assert!(
+                !text.trim().is_empty(),
+                "{name} has empty translation for {key}"
+            );
+            assert!(
+                keys::ALL.contains(&key.as_str()),
+                "{name} contains unregistered key: {key} (register it in keys.rs)"
+            );
         }
+    }
+
+    for key in keys::ALL {
+        let in_shared = shared_en_keys.contains(*key);
+        let in_native = native_en_keys.contains(*key);
+        assert!(
+            in_shared ^ in_native,
+            "msg_key {key} must live in exactly one of assets/i18n or desktop-native (shared={in_shared}, native={in_native})"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn all_keys_translated_in_en_and_zh() {
+    fn all_keys_translated_in_embedded_tables() {
         super::assert_all_keys_translated();
     }
 }

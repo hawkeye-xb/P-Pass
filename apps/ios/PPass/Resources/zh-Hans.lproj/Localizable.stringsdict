@@ -3,7 +3,7 @@
 <!-- 由 tools/ios/gen-strings.py 从 apps/android/app/src/main/res/values-zh/strings.xml 生成——不要手改。 -->
 <plist version="1.0">
 <dict>
-	<key>state_pending</key>
+	<key>backup_scope_folder_n</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>
 		<string>%#@n@</string>
@@ -14,49 +14,7 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>ld</string>
 			<key>other</key>
-			<string>还有 %1$ld 张待备份</string>
-		</dict>
-	</dict>
-	<key>cancel_remaining_label</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@n@</string>
-		<key>n</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>ld</string>
-			<key>other</key>
-			<string>取消剩余 %1$ld 张</string>
-		</dict>
-	</dict>
-	<key>cancel_remaining_confirm_title</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@n@</string>
-		<key>n</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>ld</string>
-			<key>other</key>
-			<string>取消剩余 %1$ld 张？</string>
-		</dict>
-	</dict>
-	<key>missing_source_notice_body</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@n@</string>
-		<key>n</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>ld</string>
-			<key>other</key>
-			<string>%1$ld 张照片已从手机相册删除，无法再备份。</string>
+			<string>%1$ld 文件夹</string>
 		</dict>
 	</dict>
 	<key>backup_scope_n</key>
@@ -73,7 +31,7 @@
 			<string>%1$ld 相册</string>
 		</dict>
 	</dict>
-	<key>backup_scope_folder_n</key>
+	<key>cancel_remaining_confirm_title</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>
 		<string>%#@n@</string>
@@ -84,7 +42,35 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>ld</string>
 			<key>other</key>
-			<string>%1$ld 文件夹</string>
+			<string>取消剩余 %1$ld 张？</string>
+		</dict>
+	</dict>
+	<key>cancel_remaining_label</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>取消剩余 %1$ld 张</string>
+		</dict>
+	</dict>
+	<key>missing_source_notice_body</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>%1$ld 张照片已从手机相册删除，无法再备份。</string>
 		</dict>
 	</dict>
 	<key>photos_lost_body_days</key>
@@ -99,6 +85,20 @@
 			<string>ld</string>
 			<key>other</key>
 			<string>备份已暂停 %1$ld 天。重新配对后继续备份。</string>
+		</dict>
+	</dict>
+	<key>state_pending</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>还有 %1$ld 张待备份</string>
 		</dict>
 	</dict>
 </dict>

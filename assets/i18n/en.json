@@ -1,9 +1,9 @@
 {
-  "err.not_authorized": "This device doesn't have access.",
-  "err.not_paired": "This device isn't paired with the computer yet.",
-  "err.disk_full": "The computer's disk is full. Backup is paused.",
   "diag.online_direct": "Connected directly",
   "diag.pairing": "Waiting for confirmation on the computer…",
-  "err.unsupported": "P-Pass versions are incompatible. Update to the latest version.",
-  "err.backup_failed": "Some photos weren't backed up. P-Pass will retry automatically."
+  "err.backup_failed": "Some photos weren't backed up. P-Pass will retry automatically.",
+  "err.disk_full": "The computer's disk is full. Backup is paused.",
+  "err.not_authorized": "This device doesn't have access.",
+  "err.not_paired": "This device isn't paired with the computer yet.",
+  "err.unsupported": "P-Pass versions are incompatible. Update to the latest version."
 }
