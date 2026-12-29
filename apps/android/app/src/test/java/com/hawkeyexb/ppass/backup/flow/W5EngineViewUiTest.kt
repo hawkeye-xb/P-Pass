@@ -52,7 +52,7 @@ class W5EngineViewUiTest {
     @Test
     fun `waiting outranks trouble and not-paired is not rendered as a wait`() {
         assertEquals(BackupUiState.Waiting(WaitReason.BATTERY), backupUiStateOf(p(v(GlobalState.WAITING, wait = WaitReason.BATTERY), failed = 2)))
-        assertEquals(BackupUiState.Trouble("flow.failed=2"), backupUiStateOf(p(v(GlobalState.WAITING, wait = WaitReason.NOT_PAIRED), failed = 2)))
+        assertEquals(BackupUiState.Trouble(2), backupUiStateOf(p(v(GlobalState.WAITING, wait = WaitReason.NOT_PAIRED), failed = 2)))
         assertNull(waitReasonTextRes(p(v(GlobalState.WAITING, wait = WaitReason.NOT_PAIRED))))
     }
 

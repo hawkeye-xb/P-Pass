@@ -7,6 +7,34 @@ import XCTest
 final class HomeProjectionTests: XCTestCase {
     typealias P = HomeProjection
 
+    func test2508FailureSummary() {
+        L.apply(.zh)
+        defer { L.reset() }
+        XCTAssertEqual(P.backupUiState(FlowFacts(failed: 2), noAlbums: false), .trouble("2 项备份失败"))
+    }
+
+    func test2508StageAndDetailsCopy() throws {
+        L.apply(.zh)
+        defer { L.reset() }
+        var view = EngineSnapshot(state: .running, pending: 1)
+        view.fetchingFileName = "A.mov"
+        XCTAssertEqual(TransferText.stage(view), "准备导入 · A.mov")
+        view = EngineSnapshot(state: .running, pending: 1, currentFileName: "A.mov", currentOrderId: 10,
+                              currentBytesSent: 1, currentTotalBytes: 2)
+        XCTAssertEqual(TransferText.stage(view), "发送中")
+        XCTAssertEqual(TransferText.bytes(1, 2), "1 / 2 B")
+        view.currentBytesSent = 2
+        XCTAssertEqual(TransferText.stage(view), "电脑保存中")
+        XCTAssertEqual(TransferText.bytes(2, 2), "2 / 2 B")
+        view.currentBytesSent = 0; view.currentTotalBytes = 0
+        XCTAssertEqual(TransferText.stage(view), "发送中")
+        XCTAssertEqual(L.s("sync_details"), "未完成与失败")
+        XCTAssertEqual(L.s("sync_release_note"), "释放空间前仍需检查电脑上的文件。")
+        XCTAssertEqual(SyncRow.reason(.read), "无法读取文件")
+        XCTAssertEqual(SyncRow.reason(nil), "备份失败，原因未知")
+        XCTAssertEqual(SyncRow.size(nil), "大小未知")
+    }
+
     // MARK: BackupStatusTest
 
     func test_pending_over_zero_never_yields_all_safe() {
@@ -152,7 +180,7 @@ final class HomeProjectionTests: XCTestCase {
 
     func test_waiting_outranks_failures_but_not_paired_does_not() {
         XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .waiting, waitReason: .battery), failed: 2), noAlbums: false), .waiting(.battery))
-        XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .waiting, waitReason: .notPaired), failed: 2), noAlbums: false), .trouble("flow.failed=2"))
+        XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .waiting, waitReason: .notPaired), failed: 2), noAlbums: false), .trouble(L.f("sync_failed_count", 2)))
     }
 
     func test_hero_action_pause_resume_and_hidden() {

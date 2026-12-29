@@ -82,14 +82,4 @@ class BlockedHeroSettingsTest {
             Regex("contentDescription = stringResource\\(R.string.back\\)").findAll(home).count(),
         )
     }
-
-    /** 失败卡的「查看技术详情」使用标准 TextButton。 */
-    @Test
-    fun the_trouble_details_toggle_is_a_standard_button() {
-        val home = File("src/main/java/com/hawkeyexb/ppass/ui/HomeScreen.kt").readText()
-        val block = home.substringAfter("if (copy.detail.isNotEmpty()) {").substringBefore("Spacer(Modifier.height(12.dp))")
-        assertTrue("技术详情开合必须用 TextButton", block.contains("TextButton("))
-        assertFalse("不许自绘 clickable 文本开合", block.contains(".clickable("))
-        assertTrue("开合文案不变", block.contains("R.string.trouble_details_hide") && block.contains("R.string.trouble_details_show"))
-    }
 }

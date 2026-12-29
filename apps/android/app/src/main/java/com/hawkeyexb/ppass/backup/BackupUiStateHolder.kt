@@ -17,6 +17,8 @@ import com.hawkeyexb.ppass.backup.flow.EngineView
 import com.hawkeyexb.ppass.backup.flow.FlowCommand
 import com.hawkeyexb.ppass.backup.flow.FlowDeliveryPairingLoss
 import com.hawkeyexb.ppass.backup.flow.FlowProjection
+import com.hawkeyexb.ppass.backup.flow.RetryKey
+import com.hawkeyexb.ppass.backup.flow.SyncRow
 import com.hawkeyexb.ppass.backup.flow.MissingSourceNotice
 import com.hawkeyexb.ppass.backup.flow.PairingId
 import com.hawkeyexb.ppass.backup.flow.RemainingSnapshot
@@ -385,6 +387,19 @@ class BackupUiStateHolder internal constructor(
         }
     }
 
+    internal val syncDetails = mutableStateOf<List<SyncRow>?>(null)
+    @Volatile private var detailsOpen = false
+
+    internal fun showSyncDetails(open: Boolean) {
+        detailsOpen = open
+        syncDetails.value = null
+        if (open) scheduleRefresh(recount = false)
+    }
+
+    internal fun retryOne(key: RetryKey) = command("retry-one") {
+        check(key.pairingId == pairing.pairingId && gateway?.retryOne(key) == true)
+    }
+
     fun backupNow() {
         val c = _projection.value?.let(::flowCommandOf) ?: FlowCommand.Wake
         command(c.name.lowercase()) {
@@ -456,7 +471,10 @@ class BackupUiStateHolder internal constructor(
         val p = factsOrUnreadable(
             total, view,
             onUnreadable = { e -> if (!countsUnreadableLogged) PLog.w(TAG, "home-facts: order counts unreadable", e) },
-        ) { g.facts(bucketIds, total, sinceSec) }
+        ) {
+            val facts = g.facts(bucketIds, total, sinceSec)
+            if (detailsOpen) facts.copy(details = g.syncDetails().filter { it.key.pairingId == pairing.pairingId }) else facts
+        }
         countsUnreadableLogged = !p.countsReadable
         return p
     }
@@ -490,6 +508,7 @@ class BackupUiStateHolder internal constructor(
     }
 
     private fun publish(p: FlowProjection) {
+        if (detailsOpen) syncDetails.value = p.details
         _projection.value = p
         _state.value = backupUiStateOf(p, noAlbums = lastNoAlbums)
         _countsReadable.value = p.countsReadable
@@ -564,6 +583,8 @@ internal interface EngineGateway {
     suspend fun cancelRemaining(snapshot: RemainingSnapshot)
     suspend fun restoreSkipped()
     suspend fun retryFailed()
+    fun syncDetails(): List<SyncRow>
+    suspend fun retryOne(key: RetryKey): Boolean
     fun onMediaChanged()
     fun close()
 }
@@ -594,7 +615,7 @@ private class EngineViewGateway(private val runtime: AndroidFlowRuntime) : Engin
     override val revision: Flow<Long> = engine.revision
 
     override fun facts(bucketIds: Set<Long>?, inScopeTotal: Long?, sinceSec: Long?): FlowProjection =
-        FlowProjection.facts(runtime.store, runtime.control, bucketIds, inScopeTotal, view = null, sinceSec = sinceSec, scopeTimeOf = runtime.scopeTimeOf)
+        FlowProjection.facts(runtime.store, runtime.control, bucketIds, inScopeTotal, view = null, sinceSec = sinceSec, scopeTimeOf = runtime.scopeTimeOf, pairingId = runtime.pairingId)
 
     override suspend fun pause() {
         engine.pause().await()
@@ -613,6 +634,9 @@ private class EngineViewGateway(private val runtime: AndroidFlowRuntime) : Engin
     override suspend fun restoreSkipped() {
         engine.restoreSkipped().await()
     }
+
+    override fun syncDetails() = engine.syncDetails()
+    override suspend fun retryOne(key: RetryKey) = engine.retryOne(key).await()
 
     override suspend fun retryFailed() {
         engine.retryFailed().await()

@@ -26,6 +26,7 @@ data class FlowProjection(
     val skippedByUserTotal: Long = 0L,
     /** 账本计数是否成功读取；false 表示计数字段为占位 0（不得据此判完成或失败）。 */
     val countsReadable: Boolean = true,
+    val details: List<SyncRow>? = null,
 ) {
     val state: GlobalState get() = view?.state ?: GlobalState.IDLE
 
@@ -68,6 +69,7 @@ data class FlowProjection(
             view: EngineView?,
             sinceSec: Long? = null,
             scopeTimeOf: ScopeTimeOf? = null,
+            pairingId: String? = null,
         ): FlowProjection {
             val scoped = store.countCurrentByState(bucketIds, sinceSec, scopeTimeOf)
             val all = if (bucketIds == null && sinceSec == null) scoped else store.countCurrentByState(null)
@@ -76,7 +78,8 @@ data class FlowProjection(
                 view = view,
                 confirmed = store.countConfirmedPresent(bucketIds, sinceSec, scopeTimeOf),
                 inScopeTotal = inScopeTotal,
-                failed = all[OrderState.FAILED] ?: 0L,
+                failed = if (pairingId == null) all[OrderState.FAILED] ?: 0L else
+                    store.currentInStates(setOf(OrderState.FAILED)).count { it.pairingId == pairingId }.toLong(),
                 unfinished = OrderState.entries.filter { it.isOpen }.sumOf { all[it] ?: 0L },
                 lastSuccessAt = store.lastConfirmedAtMs(),
                 missingSourceUnacknowledged = store.countSourceMissingSkipped(afterMs = ackAt),
@@ -125,7 +128,7 @@ fun backupUiStateOf(p: FlowProjection, noAlbums: Boolean = false): BackupUiState
 private fun idleUiStateOf(p: FlowProjection, noAlbums: Boolean): BackupUiState = when {
     noAlbums -> BackupUiState.NoAlbums
     !p.countsReadable -> BackupUiState.Idle
-    p.failed > 0 -> BackupUiState.Trouble("flow.failed=${p.failed}")
+    p.failed > 0 -> BackupUiState.Trouble(p.failed)
     flowAllDone(p) -> BackupUiState.AllSafe(ingested = p.done.toInt(), duplicates = 0)
     else -> BackupUiState.Idle
 }
@@ -276,6 +279,7 @@ data class TransferRow(
     val bytesText: String?,
     val pace: TransferPace,
     val quietSeconds: Int,
+    val stage: Int = if (pace == TransferPace.FINISHING) R.string.sync_saving else R.string.sync_sending,
 )
 
 fun transferRowOf(current: CurrentItem?, mark: TransferMark?, nowMs: Long): TransferRow? {
@@ -284,7 +288,9 @@ fun transferRowOf(current: CurrentItem?, mark: TransferMark?, nowMs: Long): Tran
         ?.let { ((nowMs - it.atMs).coerceAtLeast(0) / 1000).toInt() } ?: 0
     return TransferRow(
         fileName = middleEllipsize(item.fileName),
-        bytesText = bytesProgressText(item.bytesSent, item.totalBytes),
+        stage = item.stageRes(),
+        bytesText = bytesProgressText(item.bytesSent, item.totalBytes)
+            ?: item.bytesSent.takeIf { it > 0 }?.let { "$it B" },
         pace = transferPaceOf(item, mark, nowMs),
         quietSeconds = quiet,
     )
@@ -335,6 +341,7 @@ fun middleEllipsize(name: String, maxUnits: Int = TRANSFER_FILE_NAME_MAX_UNITS):
 /** 十进制 SI 单位格式化进度（1 MB = 1000×1000，与 Android API 26+ Formatter 一致）。 */
 fun bytesProgressText(bytesSent: Long, totalBytes: Long): String? {
     if (totalBytes <= 0) return null
+    if (totalBytes < 1000) return "${bytesSent.coerceIn(0, totalBytes)} / $totalBytes B"
     val (divisor, unit) = when {
         totalBytes >= 1_000_000_000L -> 1e9 to "GB"
         totalBytes >= 1_000_000L -> 1e6 to "MB"

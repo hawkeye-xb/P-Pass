@@ -5,6 +5,120 @@ import XCTest
 
 final class FlowEngineTests: XCTestCase {
 
+    func test2508ReceiptSurvivesReopen() async throws {
+        let rig = try Rig()
+        let photo = rig.photo(1, generation: 1)
+        await rig.start()
+        await rig.trigger(.appForeground)
+        let db = try SQLiteDatabase(path: rig.dir.file(SQLiteOrderStore.fileName).path)
+        var rows = 0
+        try db.query("SELECT file_name, last_error, confirmed_at FROM orders WHERE media_id = ?", [.text(photo.mediaId)]) { row in
+            rows += 1
+            XCTAssertEqual(row.text(0), "IMG_1.HEIC")
+            XCTAssertTrue(row.isNull(1))
+            XCTAssertEqual(row.int(2), rig.clock.now)
+        }
+        XCTAssertEqual(rows, 1)
+    }
+
+    func test2508OnlyCurrentPairAndVersionRetryByIdentity() async throws {
+        let rig = try Rig()
+        func add(_ n: Int, _ state: OrderState, pair: String = "e1", version: String? = nil) throws -> Order {
+            let photo = rig.photo(n, generation: Int64(n))
+            return try rig.store.insert(NewOrder(mediaId: photo.mediaId, sourceVersion: version ?? photo.sourceVersion,
+                bucketId: photo.bucket, contentHash: photo.hash, state: state, pairingId: pair, fileName: "/private/A.mov"))
+        }
+        let a = try add(1, .transferring)
+        let b = try add(2, .failed)
+        _ = try add(3, .failed, pair: "old")
+        _ = try add(4, .failed)
+        _ = try add(4, .confirmed)
+        _ = try add(5, .pending, version: "obsolete")
+        let pending = try add(6, .pending)
+        try rig.store.transition(a.id, expected: [.transferring], to: .failed, countAttempt: true, contentHash: nil,
+            advance: nil, scanTo: nil, audit: AuditRecord(eventId: "a", kind: AuditKinds.itemAttention, roundId: nil,
+            occurredAtMs: 1, payload: ["reason": "import:private exception"]))
+        let reopened = try SQLiteOrderStore(directory: rig.dir.url)
+        XCTAssertEqual(try reopened.get(a.id)?.lastError, .read)
+        XCTAssertNil(try reopened.get(a.id)?.confirmedAt)
+        let items = try await rig.engine.syncItems()
+        XCTAssertEqual(items.map(\.id.orderId), [a.id, b.id, pending.id])
+        XCTAssertEqual(items.map(\.fileName), ["A.mov", "A.mov", "A.mov"])
+        XCTAssertEqual(items.first?.sizeBytes, 11)
+        let item = try XCTUnwrap(items.first)
+        rig.pairingId.set("other")
+        let rejected = try await rig.engine.retrySyncItem(item.id)
+        XCTAssertFalse(rejected.accepted)
+        rig.pairingId.set("e1")
+        rig.control.setPaused(true)
+        let accepted = try await rig.engine.retrySyncItem(item.id)
+        XCTAssertTrue(accepted.accepted)
+        XCTAssertNil(try reopened.get(a.id)?.lastError)
+        XCTAssertEqual(try reopened.get(a.id)?.state, .pending)
+        XCTAssertEqual(try reopened.get(b.id)?.state, .failed)
+        _ = try add(2, .confirmed)
+        let stale = try await rig.engine.retrySyncItem(items[1].id)
+        XCTAssertFalse(stale.accepted)
+    }
+
+    func test2508FullProgressIsNotAReceipt() async throws {
+        let rig = try Rig()
+        rig.photo(1, generation: 1)
+        rig.delivery.progress.set { request, progress in
+            progress(request.details.sizeBytes)
+            do {
+                let row = try XCTUnwrap(rig.store.get(request.orderId))
+                XCTAssertEqual(row.state, .transferring)
+                XCTAssertNil(row.confirmedAt)
+            } catch { XCTFail("\(error)") }
+        }
+        defer { rig.delivery.progress.set { _, _ in } }
+        await rig.start()
+        await rig.trigger(.appForeground)
+        XCTAssertEqual(try rig.current(1)?.confirmedAt, rig.clock.now)
+    }
+
+    func test2508RetryDoesNotReconcileOtherFailures() async throws {
+        let rig = try Rig()
+        let first = rig.photo(1, generation: 1)
+        let second = rig.photo(2, generation: 2)
+        try rig.advanceG(2)
+        try rig.order(first, .failed)
+        try rig.order(second, .failed)
+        await rig.start()
+        let items = try await rig.engine.syncItems()
+        let choice = try XCTUnwrap(items.first)
+        let result = try await rig.engine.retrySyncItem(choice.id)
+        XCTAssertTrue(result.accepted)
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.delivery.deliveredIds, [1])
+        XCTAssertEqual(try rig.state(2), .failed)
+    }
+
+    func test2508CompanionFailureRetryAndReceipt() async throws {
+        let rig = try Rig()
+        let photo = rig.photo(1, generation: 1)
+        try rig.order(photo, .confirmed)
+        let clip = try rig.store.upsertCompanionOrder(NewCompanionOrder(mediaId: photo.mediaId, primaryHash: photo.hash,
+            state: .uploading, pairingId: "e1"))
+        try rig.store.recordCompanionName(clip.id, fileName: "folder/A.MOV")
+        try rig.store.transitionCompanionOrder(clip.id, expected: [.uploading], to: .failed)
+        let reopened = try SQLiteOrderStore(directory: rig.dir.url)
+        XCTAssertEqual(try reopened.companionOrder(clip.id)?.lastError, .unknown)
+        let items = try await rig.engine.syncItems()
+        let item = try XCTUnwrap(items.first)
+        XCTAssertEqual(item.fileName, "A.MOV")
+        XCTAssertEqual(item.id.companionId, clip.id)
+        XCTAssertNil(item.sizeBytes)
+        let result = try await rig.engine.retrySyncItem(item.id)
+        XCTAssertTrue(result.accepted)
+        XCTAssertNil(try reopened.companionOrder(clip.id)?.lastError)
+        try rig.store.transitionCompanionOrder(clip.id, expected: [.pending], to: .uploading)
+        XCTAssertNil(try reopened.companionOrder(clip.id)?.confirmedAt)
+        try rig.store.transitionCompanionOrder(clip.id, expected: [.uploading], to: .confirmed, companionHash: "mov")
+        XCTAssertEqual(try reopened.companionOrder(clip.id)?.confirmedAt, rig.clock.now)
+    }
+
     // MARK: 取件优先级
 
     // 固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试）。

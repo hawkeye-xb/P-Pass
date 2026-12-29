@@ -616,3 +616,19 @@ public enum AuditKinds {
     public static let itemSourceMissing = "flow.item.source_missing"
     public static let reconciliationResolved = "flow.reconciliation.resolved"
 }
+
+/// 身份由账本产生，界面只能原样回传，不按文件名匹配。
+public struct SyncItem: Identifiable, Equatable, Sendable {
+    public struct ID: Hashable, Sendable {
+        public let orderId: Int64
+        public let companionId: Int64?
+        let pairingId: String
+        let version: String
+    }
+    public let id: ID
+    public let mediaId: String
+    public let fileName: String?
+    public let sizeBytes: Int64?
+    public let failed: Bool
+    public let lastError: SyncFailure?
+}

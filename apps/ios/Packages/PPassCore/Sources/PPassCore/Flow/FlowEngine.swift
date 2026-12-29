@@ -729,6 +729,53 @@ public actor FlowEngine {
         try await retryFailedCapturingCycle().retried
     }
 
+    /// 只在打开明细时查元数据，不在每次字节进度发布时扫描相册。
+    public func syncItems() async throws -> [SyncItem] {
+        guard let pair = pairingId() else { return [] }
+        var items: [SyncItem] = []
+        for order in try store.currentInStates(OrderState.open) where order.pairingId == pair {
+            if let item = try await syncItem(order, clip: nil) { items.append(item) }
+        }
+        for clip in try store.companionOrders(inStates: CompanionOrderState.open) where clip.pairingId == pair {
+            guard let order = try store.currentForMedia(clip.mediaId), order.pairingId == pair,
+                  order.state == .confirmed, order.contentHash == clip.primaryHash else { continue }
+            if let item = try await syncItem(order, clip: clip) { items.append(item) }
+        }
+        return pairingId() == pair ? items : []
+    }
+
+    private func syncItem(_ order: Order, clip: CompanionOrder?) async throws -> SyncItem? {
+        try Task.checkCancellation()
+        guard let details = try await media.lookup(order.mediaId), inScope(details.snapshot.bucketId),
+              MediaOrder.same(details.snapshot.sourceVersion, order.sourceVersion),
+              let current = try store.currentForMedia(order.mediaId), current.id == order.id,
+              current.state == order.state else { return nil }
+        let id = SyncItem.ID(orderId: order.id, companionId: clip?.id, pairingId: order.pairingId, version: order.sourceVersion)
+        if let clip {
+            guard try store.companionOrder(clip.id)?.state == clip.state else { return nil }
+            // 配对视频与静图不是同一文件；没有视频元数据时绝不用静图尺寸。
+            return SyncItem(id: id, mediaId: order.mediaId, fileName: clip.fileName, sizeBytes: nil,
+                            failed: clip.state == .failed, lastError: clip.lastError)
+        }
+        return SyncItem(id: id, mediaId: order.mediaId, fileName: order.fileName ?? syncFileName(details.fileName),
+                        sizeBytes: details.sizeBytes > 0 ? details.sizeBytes : nil,
+                        failed: order.state == .failed, lastError: order.lastError)
+    }
+
+    public func retrySyncItem(_ id: SyncItem.ID) async throws -> (accepted: Bool, generation: UInt64?) {
+        guard pairingId() == id.pairingId, let order = try store.get(id.orderId),
+              let details = try await media.lookup(order.mediaId), inScope(details.snapshot.bucketId),
+              MediaOrder.same(details.snapshot.sourceVersion, id.version),
+              writeAllowed(), pairingId() == id.pairingId, !Task.isCancelled,
+              try store.retrySyncItem(id, audit: audit(AuditKinds.roundControlled, ["action": "retry"])) else {
+            return (false, nil)
+        }
+        bump()
+        guard id.companionId == nil else { return (true, nil) }
+        // .retryFailed 会启动整轮兜底对账，把其他未到上限的失败项也重试。
+        return (true, await triggerAndCaptureGeneration(.manual).generation)
+    }
+
     /// 用户点「重试」并同步捕获对应触发代次，供持续后台任务原子校验短轮次是否已提前结束。
     public func retryFailedCapturingCycle() async throws -> (retried: Int, cycleGeneration: UInt64?) {
         let n = try store.retryFailed(audit: audit(AuditKinds.roundControlled, ["action": "retry"]))
@@ -1534,7 +1581,7 @@ public actor FlowEngine {
         if lease.photosOnly, Self.isVideo(details) {
             // 仅短任务窗口时视频留给长窗口：建待传输行并推进游标以免阻塞后续照片。
             try store.insert(
-                NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .pending, pairingId: pairingId),
+                NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .pending, pairingId: pairingId, fileName: details.fileName),
                 advance: progress.advance, scanTo: progress.scanTo, audit: nil
             )
             roundVideosDeferred.insert(snapshot.mediaId)
@@ -1553,7 +1600,7 @@ public actor FlowEngine {
         switch imported {
         case nil:
             // 读不出来（两次）：记一次失败（有上限），游标照常推进，不在这张上打转。
-            let row = try store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .transferring, pairingId: pairingId))
+            let row = try store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .transferring, pairingId: pairingId, fileName: details.fileName))
             try fail(row, progress, failure)
             return .next
         case .revokedEpoch:
@@ -1563,7 +1610,7 @@ public actor FlowEngine {
             // 照片库还列着、文件读不到：记「源已删」（同版本即结局，不再算待办），游标推进。
             let record = itemAudit(AuditKinds.itemSourceMissing, snapshot.mediaId, ["mediaId": snapshot.mediaId])
             try store.insert(
-                NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .skippedSourceMissing, pairingId: pairingId),
+                NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .skippedSourceMissing, pairingId: pairingId, fileName: details.fileName),
                 advance: progress.advance, scanTo: progress.scanTo, audit: record
             )
             countOutcome(record)
@@ -1583,7 +1630,7 @@ public actor FlowEngine {
             let details = details.withSize(size)
             let hash = handle.contentHash
             return try await withHeldImport(handle) {
-                let row = try self.store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: hash, state: .transferring, pairingId: pairingId))
+                let row = try self.store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: hash, state: .transferring, pairingId: pairingId, fileName: details.fileName))
                 self.bump()
                 return try await self.deliverAndCommit(row, handle: handle, details: details, progress: progress, round: round, pairingId: pairingId)
             }
@@ -1659,7 +1706,7 @@ public actor FlowEngine {
                     guard try await self.settleSourceMissing(order, reason: "content_changed", discard: true) else {
                         return .next
                     }
-                    let row = try self.store.insert(NewOrder(mediaId: order.mediaId, sourceVersion: order.sourceVersion, bucketId: order.bucketId, contentHash: hash, state: .transferring, pairingId: pairingId))
+                    let row = try self.store.insert(NewOrder(mediaId: order.mediaId, sourceVersion: order.sourceVersion, bucketId: order.bucketId, contentHash: hash, state: .transferring, pairingId: pairingId, fileName: details.fileName))
                     self.bump()
                     return try await self.deliverAndCommit(row, handle: handle, details: details, progress: Progress(), round: round, pairingId: pairingId)
                 }
@@ -1728,6 +1775,12 @@ public actor FlowEngine {
         let sent = SentBytes()
         setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
         let attempt = try await deliverWithRetries(request, round: round, observed: sent)
+        // 回执已到或交付已终止，不能在等伴随视频时继续显示主图保存中。
+        if status.current?.orderId == order.id {
+            var next = status
+            next.current = nil
+            setStatus(next)
+        }
         let outcome: DeliveryOutcome
         switch attempt {
         case let .outcome(value): outcome = value
@@ -1752,13 +1805,7 @@ public actor FlowEngine {
                     recovered("a photo was confirmed")
                     bump()
                     if let onOrderConfirmed {
-                        let confirmedAtMs: Int64? = {
-                            if let stored = try? store.get(order.id) {
-                                if stored.updatedAtMs > 0 { return stored.updatedAtMs }
-                                if stored.createdAtMs > 0 { return stored.createdAtMs }
-                            }
-                            return record.occurredAtMs > 0 ? record.occurredAtMs : nil
-                        }()
+                        let confirmedAtMs = record.occurredAtMs
                         await onOrderConfirmed(
                             ConfirmedPrimaryItem(
                                 orderId: order.id,
@@ -1970,7 +2017,7 @@ public actor FlowEngine {
                     continue
                 }
                 let record = audit(AuditKinds.reconciliationResolved, ["disposition": "REUPLOAD", "contentHash": hash])
-                try store.insert(NewOrder(mediaId: order.mediaId, sourceVersion: order.sourceVersion, bucketId: order.bucketId, contentHash: hash, state: .pending, pairingId: order.pairingId), advance: nil, scanTo: nil, audit: record)
+                try store.insert(NewOrder(mediaId: order.mediaId, sourceVersion: order.sourceVersion, bucketId: order.bucketId, contentHash: hash, state: .pending, pairingId: order.pairingId, fileName: order.fileName), advance: nil, scanTo: nil, audit: record)
                 countOutcome(record)
                 requeued += 1
             }

@@ -117,8 +117,6 @@
     <string name="idle_auto_hint_any_network">Backs up automatically when the battery isn\'t low</string>
     <!-- T-083: trouble card ： human copy only; raw errors live behind this fold -->
     <string name="try_again">Try again</string>
-    <string name="trouble_details_show">Show technical details</string>
-    <string name="trouble_details_hide">Hide technical details</string>
     <!-- #130 layer 1: definitive-event notifications (pairing lost / photo access revoked / system stopped
          background backup). Facts only, no guessing at causes. Titles reuse pairing_lost_title /
          partial_access_title / no_media_access_title. -->
@@ -368,4 +366,19 @@
     <string name="remove_from_phone_partial_continue">Remove the rest</string>
     <string name="a11y_on_device_removable_badge">On this phone and removable</string>
     <string name="photos_filter_menu_a11y">Filter photos</string>
+    <string name="sync_preparing">Preparing to import · %1$s</string>
+    <string name="sync_sending">Sending</string>
+    <string name="sync_saving">Saving on computer</string>
+    <string name="sync_failed_count">Failed backups: %1$d</string>
+    <string name="sync_details">Pending and failed backups</string>
+    <string name="sync_release_note">Files on the computer still need to be checked before freeing up space.</string>
+    <string name="sync_unknown_name">Unknown file name</string>
+    <string name="sync_unknown_size">Unknown size</string>
+    <string name="sync_waiting">Waiting to send</string>
+    <string name="sync_error_read">Could not read the file</string>
+    <string name="sync_error_connection">Connection to the computer interrupted</string>
+    <string name="sync_error_save">Could not save on the computer</string>
+    <string name="sync_error_unknown">Backup failed for an unknown reason</string>
+    <string name="sync_retry">Retry</string>
+    <string name="sync_empty">No pending or failed backups</string>
 </resources>

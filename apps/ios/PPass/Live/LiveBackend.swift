@@ -631,7 +631,10 @@ final class LiveBackend: @unchecked Sendable {
             startMediaWatcher: { [weak self] in self?.mediaWatcher.start() },
             readEngineView: { [engine] in (await engine.pendingKnown, await engine.view) },
             readOrderCounts: { [orders = self.orders, control = self.control, logger] nowMs in
-                let counts = Result { try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs) }
+                let counts = Result {
+                    let base = try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs)
+                    return try orders.withSyncCounts(base, pairingId: pairingId())
+                }
                 if case .failure(let error) = counts { logger.log("home-facts: order counts unreadable: \(error)") }
                 return counts
             },
@@ -2029,6 +2032,30 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             total: batchSummary?.total ?? 0,
             baselineFailed: batchSummary?.failed ?? 0
         )
+    }
+
+    var syncPairingId: String? {
+        guard let pair = backend.pairingStore.load(), !pair.lost else { return nil }
+        return pair.pairingId
+    }
+
+    func syncItems() async throws -> [SyncItem] {
+        try await backend.engine.syncItems()
+    }
+
+    func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool {
+        guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
+        return try await command("retrySyncItem") {
+            let result = try await backend.engine.retrySyncItem(id)
+            guard result.accepted else { return false }
+            if let generation = result.generation {
+                backend.continuedCycleTracker.markExplicit(cycleGeneration: generation)
+                await backend.requestContinuedBackup(origin: .foregroundUserAction, cycleGeneration: generation)
+            } else if let clip = id.companionId, !backend.control.paused() {
+                _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive, retryOnly: clip)
+            }
+            return true
+        }
     }
 
     func retryFailed() async throws {

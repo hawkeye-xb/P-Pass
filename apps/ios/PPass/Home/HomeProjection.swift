@@ -13,6 +13,7 @@ struct EngineSnapshot: Equatable {
     var currentOrderId: Int64?
     var currentBytesSent: Int64 = 0
     var currentTotalBytes: Int64 = 0
+    var fetchingMediaId: String?
     var fetchingFileName: String?
     var fetchingFromICloud = false
     var fetchingFraction: Double?
@@ -37,6 +38,7 @@ struct EngineSnapshot: Equatable {
                   desktopFreeBytes: view.desktopHealth?.freeBytes,
                   currentOrderId: view.current?.orderId, currentBytesSent: view.current?.bytesSent ?? 0,
                   currentTotalBytes: view.current?.totalBytes ?? 0)
+        fetchingMediaId = view.fetching?.mediaId
         fetchingFileName = view.fetching?.fileName
         fetchingFromICloud = view.fetching?.fromICloud ?? false
         fetchingFraction = view.fetching?.fraction
@@ -158,7 +160,7 @@ enum HomeProjection {
     private static func idleState(_ f: FlowFacts, noAlbums: Bool) -> BackupUiState {
         if noAlbums { return .noAlbums }
         if !f.countsReadable { return .idle }
-        if f.failed > 0 { return .trouble("flow.failed=\(f.failed)") }
+        if f.failed > 0 { return .trouble(L.f("sync_failed_count", f.failed)) }
         if allDone(f) { return .allSafe(ingested: Int(f.done)) }
         return .idle
     }
@@ -326,9 +328,52 @@ enum HomeProjection {
     }
 }
 
+struct SyncRow: Identifiable, Equatable {
+    let id: SyncItem.ID
+    let name: String
+    let size: String
+    let status: String
+    let canRetry: Bool
+
+    init(_ item: SyncItem, view: EngineSnapshot?) {
+        id = item.id
+        name = item.fileName ?? L.s("sync_unknown_name")
+        let primary = item.id.companionId == nil && view?.state == .running
+        let sending = primary && view?.currentOrderId == item.id.orderId
+        let preparing = primary && view?.fetchingMediaId == item.mediaId
+        size = Self.size(item.sizeBytes ?? (sending ? view?.currentTotalBytes : nil))
+        canRetry = item.failed && !sending && !preparing
+        if canRetry { status = Self.reason(item.lastError) }
+        else if (sending || preparing), let view { status = TransferText.stage(view) }
+        else { status = L.s("sync_waiting") }
+    }
+
+    static func size(_ bytes: Int64?) -> String {
+        guard let bytes, bytes > 0 else { return L.s("sync_unknown_size") }
+        return L.byteCount(bytes)
+    }
+
+    static func reason(_ failure: SyncFailure?) -> String {
+        switch failure {
+        case .read: return L.s("sync_error_read")
+        case .save: return L.s("sync_error_save")
+        case .connection: return L.s("sync_error_connection")
+        case .unknown, nil: return L.s("sync_error_unknown")
+        }
+    }
+}
+
 enum TransferText {
+    static func stage(_ view: EngineSnapshot) -> String {
+        if view.currentFileName == nil, let name = view.fetchingFileName {
+            return L.f("sync_preparing", name)
+        }
+        return L.s(isFinishing(sent: view.currentBytesSent, total: view.currentTotalBytes) ? "sync_saving" : "sync_sending")
+    }
+
     static func bytes(_ sent: Int64, _ total: Int64) -> String? {
-        guard total > 0 else { return nil }
+        guard total > 0 else { return sent > 0 ? L.byteCount(sent) : nil }
+        if total < 1000 { return "\(min(max(sent, 0), total)) / \(total) B" }
         let (div, unit): (Double, String) = total >= 1_000_000_000 ? (1e9, "GB") : total >= 1_000_000 ? (1e6, "MB") : (1e3, "KB")
         func fmt(_ v: Int64) -> String {
             if v <= 0 { return "0" }

@@ -1093,7 +1093,7 @@ actor LivePhotoBackfillCoordinator {
 
     /// 若用户已暂停备份 / 关掉自动备份 / 条件不满足则立即跳过，绝不触碰 PhotoKit 或网络。
     @discardableResult
-    func runIfAllowed(isForeground: Bool) async -> LivePhotoBackfillRunResult {
+    func runIfAllowed(isForeground: Bool, retryOnly: Int64? = nil) async -> LivePhotoBackfillRunResult {
         if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground), origin: .live) {
             return .skipped(skip)
         }
@@ -1112,7 +1112,7 @@ actor LivePhotoBackfillCoordinator {
                 _ = await previousDraining.value
             }
             if Task.isCancelled { return .empty }
-            return await self.executeBatch(isForeground: isForeground, batchGeneration: myClaimGeneration)
+            return await self.executeBatch(isForeground: isForeground, batchGeneration: myClaimGeneration, retryOnly: retryOnly)
         }
         activeTask = task
         let result = await task.value
@@ -1339,6 +1339,7 @@ actor LivePhotoBackfillCoordinator {
                 let captureAtMs = captureAtMsHint > 0
                     ? captureAtMsHint
                     : (livePhotoChecker?.captureAtMs(for: order.mediaId) ?? 0)
+                try store.recordCompanionName(order.id, fileName: original.info.originalFilename)
                 let metadata = CompanionUploadMetadata(
                     fileName: original.info.originalFilename,
                     mimeType: original.info.mimeType,
@@ -1415,7 +1416,7 @@ actor LivePhotoBackfillCoordinator {
         }
     }
 
-    private func executeBatch(isForeground: Bool, batchGeneration: UInt64) async -> LivePhotoBackfillRunResult {
+    private func executeBatch(isForeground: Bool, batchGeneration: UInt64, retryOnly: Int64?) async -> LivePhotoBackfillRunResult {
         if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground), origin: .live) {
             return .skipped(skip)
         }
@@ -1424,6 +1425,25 @@ actor LivePhotoBackfillCoordinator {
             return .empty
         }
         do {
+            if let retryOnly {
+                // 显式单项意图不运行整批恢复，也不改变其他失败订单的重试次数。
+                guard let clip = try store.companionOrder(retryOnly), clip.state == .pending,
+                      clip.pairingId == currentPairingId?(),
+                      let primary = try store.currentForMedia(clip.mediaId), primary.state == .confirmed,
+                      primary.pairingId == clip.pairingId, primary.contentHash == clip.primaryHash else { return .empty }
+                activeOrigin = clip.origin
+                defer { activeOrigin = nil }
+                switch await processOrderStep(clip, origin: clip.origin, lane: .idleCoordinator,
+                                              isForeground: isForeground, batchGeneration: batchGeneration) {
+                case .confirmed: return .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0)
+                case .failed: return .processed(confirmed: 0, skippedEdited: 0, failed: 1, deferred: 0)
+                case .skippedEdited: return .processed(confirmed: 0, skippedEdited: 1, failed: 0, deferred: 0)
+                case .stoppedMidRun(let reason): return .stoppedMidRun(reason)
+                case .cancelled, .skippedClaim: return .empty
+                case .deferredItem, .deferredBatch, .deferredByBusy:
+                    return .processed(confirmed: 0, skippedEdited: 0, failed: 0, deferred: 1)
+                }
+            }
             // 仅在进程内无任何存活批次认领订单时才回收崩溃遗留的 .uploading 订单，
             // 避免正在取消收尾的旧批次被强行回收后被新批次重复认领。
             if claimedOrderOwners.isEmpty {

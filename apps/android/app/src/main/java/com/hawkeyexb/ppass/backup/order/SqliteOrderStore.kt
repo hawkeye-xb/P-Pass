@@ -31,7 +31,7 @@ class SqliteOrderStore private constructor(
          * v6（#1263）：orders 与 skip_list 加 `date_added_sec`（范围的时间条件）。**v5→v6 只加列、不删表**（同 v3→v4 的理由：
          * 已确认的行是「哪些照片传过」的唯一记录）；老行记 0，「从今天起」时不在范围里，「全部」时照常。
          */
-        private const val SCHEMA_VERSION = 6
+        private const val SCHEMA_VERSION = 7
         private const val PAGE_SIZE = 256
         private const val AUDIT_ONCE_PREFIX = "audit_once:"
 
@@ -65,7 +65,10 @@ class SqliteOrderStore private constructor(
                 updated_at_ms   INTEGER NOT NULL,
                 source_missing  INTEGER NOT NULL DEFAULT 0,
                 location_redacted INTEGER NOT NULL DEFAULT 0,
-                date_added_sec  INTEGER NOT NULL DEFAULT 0
+                date_added_sec  INTEGER NOT NULL DEFAULT 0,
+                file_name TEXT,
+                last_error TEXT,
+                confirmed_at_ms INTEGER
             )
             """.trimIndent(),
             *ORDER_INDEXES.toTypedArray(),
@@ -101,7 +104,7 @@ class SqliteOrderStore private constructor(
         )
 
         private const val COLUMNS =
-            "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, location_redacted, date_added_sec"
+            "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing, location_redacted, date_added_sec, file_name, last_error, confirmed_at_ms"
 
         /** 「o 是它那个 media_id 的当前行」。 */
         private const val IS_CURRENT = "o.id = (SELECT MAX(id) FROM orders WHERE media_id = o.media_id)"
@@ -141,6 +144,11 @@ class SqliteOrderStore private constructor(
                     3 -> db.execSQL("ALTER TABLE orders ADD COLUMN location_redacted INTEGER NOT NULL DEFAULT 1")
                     4 -> migrateV4ToV5(db)
                     5 -> V5_TO_V6.forEach(db::execSQL)
+                    6 -> {
+                        db.execSQL("ALTER TABLE orders ADD COLUMN file_name TEXT")
+                        db.execSQL("ALTER TABLE orders ADD COLUMN last_error TEXT")
+                        db.execSQL("ALTER TABLE orders ADD COLUMN confirmed_at_ms INTEGER")
+                    }
                     else -> throw SQLiteException("Missing order database migration: $version → ${version + 1}")
                 }
             }
@@ -225,6 +233,9 @@ class SqliteOrderStore private constructor(
         locationRedacted = getInt(11) != 0,
         locationVerdict = LocationVerdict.ofCode(getInt(11)),
         dateAddedSec = getLong(12),
+        fileName = getString(13),
+        lastError = getString(14)?.let { code -> OrderError.entries.find { it.name == code } ?: OrderError.UNKNOWN },
+        confirmedAt = if (isNull(15)) null else getLong(15),
     )
 
     private fun queryOrders(sql: String, vararg args: String): List<Order> =
@@ -248,6 +259,8 @@ class SqliteOrderStore private constructor(
             put("source_missing", 0)
             put("location_redacted", if (order.locationRedacted) 1 else 0)
             put("date_added_sec", order.dateAddedSec)
+            put("file_name", order.fileName.displayNameOnly())
+            if (order.receipt && order.state == OrderState.CONFIRMED) put("confirmed_at_ms", now)
         }
         // insertOrThrow：失败抛异常，事务随之回滚（insert() 会吞掉错误返回 -1）。
         return insertOrThrow("orders", null, values)
@@ -385,18 +398,23 @@ class SqliteOrderStore private constructor(
         advance: GenerationAdvance?,
         scanTo: Long?,
         audit: AuditRecord?,
+        error: OrderError?,
+        receipt: Boolean,
     ): Boolean {
         if (expected.isEmpty()) return false
         require(contentHash == null || contentHash.isNotBlank()) { "contentHash must be null or non-blank" }
         val placeholders = expected.joinToString(",") { "?" }
         val attemptsSql = if (countAttempt) ", attempts = attempts + 1" else ""
         val hashSql = if (contentHash != null) ", content_hash = IFNULL(content_hash, ?)" else ""
-        val sql = "UPDATE orders SET state = ?, updated_at_ms = ?$attemptsSql$hashSql WHERE id = ? AND state IN ($placeholders)"
+        val sql = "UPDATE orders SET state = ?, updated_at_ms = ?, last_error = ?, confirmed_at_ms = ?$attemptsSql$hashSql WHERE id = ? AND state IN ($placeholders)"
         return inTransaction {
             val changed = compileStatement(sql).use { st ->
                 var i = 1
                 st.bindString(i++, to.name)
-                st.bindLong(i++, clock())
+                val now = clock()
+                st.bindLong(i++, now)
+                if (to == OrderState.FAILED && error != null) st.bindString(i++, error.name) else st.bindNull(i++)
+                if (receipt && to == OrderState.CONFIRMED) st.bindLong(i++, now) else st.bindNull(i++)
                 if (contentHash != null) st.bindString(i++, contentHash)
                 st.bindLong(i++, id)
                 expected.forEach { s -> st.bindString(i++, s.name) }
@@ -553,7 +571,7 @@ class SqliteOrderStore private constructor(
 
     override fun retryFailed(audit: AuditRecord?): Int = inTransaction {
         val changed = compileStatement(
-            "UPDATE orders SET state = '${OrderState.PENDING.name}', updated_at_ms = ? " +
+            "UPDATE orders SET state = '${OrderState.PENDING.name}', last_error = NULL, updated_at_ms = ? " +
                 "WHERE state = '${OrderState.FAILED.name}' AND id = (SELECT MAX(id) FROM orders o2 WHERE o2.media_id = orders.media_id)",
         ).use { st ->
             st.bindLong(1, clock())

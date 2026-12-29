@@ -1,6 +1,6 @@
 import SwiftUI
 @testable import PPass
-import PPassCore
+@testable import PPassCore
 import UIKit
 import XCTest
 
@@ -8,6 +8,17 @@ import XCTest
 @MainActor
 final class HeroCardTests: XCTestCase {
     private final class StubHeroEngine: BackupEngine {
+        var syncPairingId: String? = "pair1"
+        var onRetry: ((SyncItem.ID) -> Void)?
+        func syncItems() async throws -> [SyncItem] {
+            guard let pair = syncPairingId else { return [] }
+            let name = pair == "pair1" ? "A.mov" : "B.mov"
+            let a = SyncItem.ID(orderId: 1, companionId: nil, pairingId: pair, version: "v1")
+            let b = SyncItem.ID(orderId: 2, companionId: nil, pairingId: pair, version: "v1")
+            return [SyncItem(id: a, mediaId: "id-1", fileName: name, sizeBytes: 1000, failed: true, lastError: .read),
+                    SyncItem(id: b, mediaId: "id-2", fileName: name, sizeBytes: nil, failed: false, lastError: nil)]
+        }
+        func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool { onRetry?(id); return true }
         var stubFacts: FlowFacts
         init(facts: FlowFacts) { self.stubFacts = facts }
         func facts() -> FlowFacts { stubFacts }
@@ -45,6 +56,85 @@ final class HeroCardTests: XCTestCase {
         func addFolderSource(at url: URL, displayName: String) async throws {}
         func reauthorizeFolderSource(id: String, at url: URL) async throws {}
         func removeFolderSource(id: String) throws {}
+    }
+
+    private func elements(_ view: UIView) -> [NSObject] {
+        var seen = Set<ObjectIdentifier>()
+        var result: [NSObject] = []
+        func visit(_ object: Any) {
+            guard let node = object as? NSObject, seen.insert(ObjectIdentifier(node)).inserted else { return }
+            if node.accessibilityLabel != nil { result.append(node) }
+            if let children = node.accessibilityElements { children.forEach(visit) }
+            else {
+                let count = node.accessibilityElementCount()
+                if (1..<10000).contains(count) {
+                    for i in 0..<count { if let child = node.accessibilityElement(at: i) { visit(child) } }
+                }
+            }
+            (node as? UIView)?.subviews.forEach(visit)
+        }
+        visit(view)
+        return result
+    }
+
+    func test2508RedCardOpensDetailsAndSameCountPairChangeReplacesRows() throws {
+        let fake = FakeBackend.make(.trouble)
+        let engine = StubHeroEngine(facts: FlowFacts(view: EngineSnapshot(), failed: 1, unfinished: 2))
+        let app = AppModel(backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live,
+            media: fake.media, pairing: fake.pairing, engine: engine, entitlement: fake.entitlement))
+        L.apply(.zh)
+        defer { L.reset() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: SettingsScreen().environmentObject(app))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        func find(_ text: String) throws -> NSObject {
+            let deadline = Date().addingTimeInterval(3)
+            repeat {
+                host.view.layoutIfNeeded()
+                if let result = elements(host.view).first(where: { $0.accessibilityLabel?.contains(text) == true }) { return result }
+                _ = RunLoop.main.run(mode: .default, before: deadline)
+            } while Date() < deadline
+            return try XCTUnwrap(nil, "缺少 \(text): \(elements(host.view).compactMap(\.accessibilityLabel))")
+        }
+        let idle = engine.stubFacts
+        var v = EngineSnapshot(state: .running, pending: 1)
+        v.fetchingFileName = "A.mov"
+        for (sent, total, title) in [(0, 0, "准备导入 · A.mov"), (1, 2, "发送中 · A.mov"), (2, 2, "电脑保存中 · A.mov")] {
+            if total > 0 {
+                v = EngineSnapshot(state: .running, pending: 1, currentFileName: "A.mov", currentOrderId: 1,
+                                   currentBytesSent: Int64(sent), currentTotalBytes: Int64(total))
+            }
+            engine.stubFacts.view = v
+            app.refresh()
+            _ = try find(title)
+            if total > 0 { _ = try find("\(sent) / 2 B") }
+        }
+        engine.stubFacts = idle
+        app.refresh()
+        _ = try find("1 项备份失败")
+        XCTAssertTrue(try find("未完成与失败").accessibilityActivate())
+        _ = try find("A.mov")
+        _ = try find(L.byteCount(1000))
+        _ = try find("无法读取文件")
+        _ = try find("大小未知")
+        _ = try find("等待发送")
+        _ = try find("释放空间前仍需检查电脑上的文件。")
+        XCTAssertFalse(elements(host.view).contains { $0.accessibilityLabel?.contains("flow.failed") == true })
+        let accepted = expectation(description: "按唯一订单重试")
+        engine.onRetry = { id in
+            XCTAssertEqual(id.orderId, 1)
+            XCTAssertEqual(id.pairingId, "pair1")
+            accepted.fulfill()
+        }
+        XCTAssertTrue(try find("重试").accessibilityActivate())
+        wait(for: [accepted], timeout: 3)
+        engine.syncPairingId = "pair2"
+        app.refresh()
+        _ = try find("B.mov")
+        XCTAssertFalse(elements(host.view).contains { $0.accessibilityLabel?.contains("A.mov") == true })
     }
 
     private func firstCollectionView(in root: UIView) -> UICollectionView? {

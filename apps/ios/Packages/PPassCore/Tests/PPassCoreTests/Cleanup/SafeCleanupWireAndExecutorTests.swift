@@ -230,6 +230,35 @@ private final class MockCommitter: SafeCleanupLedgerCommitting, @unchecked Senda
 }
 
 final class SafeCleanupWireAndExecutorTests: XCTestCase {
+    func test2508EmptyDetailsAndReceiptCannotAuthorizeDeletion() async throws {
+        let rig = try Rig()
+        let photo = rig.photo(1, generation: 1)
+        let hash = makeHash(0xa1)
+        let order = try rig.store.insert(NewOrder(mediaId: photo.mediaId, sourceVersion: photo.sourceVersion,
+            bucketId: photo.bucket, contentHash: hash, state: .transferring, pairingId: "e1"))
+        try rig.store.transition(order.id, expected: [.transferring], to: .confirmed, countAttempt: false,
+            contentHash: nil, advance: nil, scanTo: nil, audit: AuditRecord(eventId: "receipt", kind: AuditKinds.itemConfirmed,
+            roundId: nil, occurredAtMs: 123, payload: ["receiptRef": "receipt"]))
+        XCTAssertNotNil(try rig.current(1)?.confirmedAt)
+        let details = try await rig.engine.syncItems()
+        XCTAssertTrue(details.isEmpty)
+        let binding = makeBinding(pairingId: "e1")
+        let missing = Locked(false)
+        let verifier = MockVerifier { hashes, _ in
+            AssetVerifyPresentReply(verified: missing.get() ? [] : hashes, missing: missing.get() ? hashes : [], binding: binding)
+        }
+        let deleter = MockDeleter()
+        let executor = SafeCleanupExecutor(verifier: verifier, deleter: deleter, ledgerCommitter: MockCommitter(),
+                                           livePairingIdProvider: { binding.pairingId })
+        let candidate = SafeCleanupCandidate(localIdentifier: photo.mediaId, orderIds: [order.id], source: .backedUpOrder,
+                                             primaryHash: hash, estimatedBytes: photo.size)
+        guard case .readyToDelete(let plan) = try await executor.verify(candidates: [candidate]) else { return XCTFail() }
+        missing.set(true)
+        do { _ = try await executor.executeDeletion(plan: plan); XCTFail("stale receipt authorized deletion") }
+        catch let error as SafeCleanupError { XCTAssertEqual(error, .reverificationFailed(missingCount: 1)) }
+        XCTAssertTrue(deleter.deleteCalls.isEmpty)
+    }
+
     func testProtoConstantsAndWireSerdeDefaults() throws {
         XCTAssertEqual(SafeCleanupProto.capability, "asset.verify_present.bound.v1")
         XCTAssertEqual(SafeCleanupProto.legacyCapability, "asset.verify_present.v1")

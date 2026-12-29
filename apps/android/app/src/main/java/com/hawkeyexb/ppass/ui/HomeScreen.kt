@@ -46,7 +46,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
+import com.hawkeyexb.ppass.backup.flow.SyncRow
+import com.hawkeyexb.ppass.backup.flow.CurrentItem
+import com.hawkeyexb.ppass.backup.flow.RetryKey
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,7 +97,7 @@ sealed class BackupUiState {
     data object Paused : BackupUiState()
     data class Waiting(val reason: WaitReason) : BackupUiState()
     data object NoAlbums : BackupUiState()
-    data class Trouble(val text: String) : BackupUiState()
+    data class Trouble(val failed: Long) : BackupUiState()
 }
 
 @Composable
@@ -131,6 +135,12 @@ internal fun HomeScreen(
     missingSourceNotice: com.hawkeyexb.ppass.backup.flow.MissingSourceNotice? = null,
     transferProgress: Float? = null,
     transferRow: com.hawkeyexb.ppass.backup.flow.TransferRow? = null,
+    syncPairingId: String? = null,
+    syncRows: List<SyncRow>? = null,
+    syncCurrent: CurrentItem? = null,
+    syncFailed: Long = (state as? BackupUiState.Trouble)?.failed ?: 0,
+    onSyncDetails: (Boolean) -> Unit = {},
+    onRetryOne: (RetryKey) -> Unit = {},
     cancelRemainingCount: Long? = null,
     onRequestCancelRemaining: () -> Unit = {},
     skippedCount: Long? = null,
@@ -390,7 +400,9 @@ internal fun HomeScreen(
                             val slots = heroBusySlotsOf(line as StatusLine.Working, transferRow, transferProgress)
                             val textMaxLines = heroBusyTextMaxLines(slots)
                             Text(
-                                slots.fileNameOverride ?: workingText(line),
+                                if (slots.fileNameOverride != null && transferRow != null) {
+                                    syncStageText(transferRow.stage, slots.fileNameOverride)
+                                } else workingText(line),
                                 fontSize = 13.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium,
                                 color = PPColor.Ink60,
                                 maxLines = textMaxLines, minLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
@@ -521,65 +533,25 @@ internal fun HomeScreen(
             notice()
         }
 
-        if (state is BackupUiState.Trouble && !connection.needsRepair) {
+        var detailsOpen by remember(syncPairingId, connection.needsRepair) { mutableStateOf(false) }
+        if (syncFailed > 0 && !connection.needsRepair) {
             Spacer(Modifier.height(12.dp))
             Surface(
+                onClick = { detailsOpen = true },
                 color = PPColor.ActBg,
                 shape = RoundedCornerShape(PPSize.RadiusCard),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.padding(18.dp)) {
-                    val copy = troubleTextOf(
-                        rawError = state.text,
-                        humanBody = stringResource(R.string.run_failed),
-                    )
-                    Text(
-                        stringResource(R.string.state_trouble),
-                        fontSize = 16.sp, fontWeight = FontWeight.Bold, color = PPColor.Act,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        copy.main,
-                        fontSize = 14.sp, lineHeight = 21.sp, color = PPColor.Ink60,
-                    )
-                    if (copy.detail.isNotEmpty()) {
-                        var showDetail by remember { mutableStateOf(false) }
-                        Spacer(Modifier.height(6.dp))
-                        TextButton(onClick = { showDetail = !showDetail }) {
-                            Text(
-                                stringResource(
-                                    if (showDetail) R.string.trouble_details_hide
-                                    else R.string.trouble_details_show
-                                ),
-                                fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                                color = PPColor.Ink40,
-                                textDecoration = TextDecoration.Underline,
-                            )
-                        }
-                        if (showDetail) {
-                            Text(
-                                copy.detail,
-                                fontSize = 12.sp, lineHeight = 17.sp,
-                                fontFamily = FontFamily.Monospace, color = PPColor.Ink40,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = onBackupNow,
-                        modifier = Modifier.fillMaxWidth().height(PPSize.TapMin),
-                        shape = RoundedCornerShape(PPSize.RadiusControl),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PPColor.Ink, contentColor = PPColor.Paper,
-                        ),
-                    ) {
-                        Text(
-                            stringResource(R.string.try_again),
-                            fontSize = 17.sp, fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
+                Text(stringResource(R.string.sync_failed_count, syncFailed), Modifier.padding(18.dp),
+                    style = MaterialTheme.typography.titleMedium, color = PPColor.Act)
             }
+        }
+        if (detailsOpen && !connection.needsRepair) {
+            androidx.compose.runtime.DisposableEffect(Unit) {
+                onSyncDetails(true)
+                onDispose { onSyncDetails(false) }
+            }
+            SyncDetailsDialog(syncRows, syncCurrent, countsReadable, commandPending, onRetryOne) { detailsOpen = false }
         }
 
         if (connection.needsRepair) {
@@ -1357,4 +1329,49 @@ internal fun CellRow(label: String, value: String? = null, onClick: (() -> Unit)
                 .heightIn(min = CellRowHeight),
         )
     }
+}
+
+@Composable
+private fun syncStageText(stage: Int, name: String): String =
+    if (stage == R.string.sync_preparing) stringResource(stage, name) else "${stringResource(stage)} · $name"
+
+@Composable
+private fun SyncDetailsDialog(
+    rows: List<SyncRow>?,
+    current: CurrentItem?,
+    readable: Boolean,
+    busy: Boolean,
+    retry: (RetryKey) -> Unit,
+    dismiss: () -> Unit,
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.sync_details)) },
+        confirmButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.back)) } },
+        text = {
+            Column {
+                Text(stringResource(R.string.sync_release_note))
+                when {
+                    !readable -> Text(stringResource(R.string.hero_counts_unreadable))
+                    rows == null -> androidx.compose.material3.LinearProgressIndicator()
+                    rows.isEmpty() -> Text(stringResource(R.string.sync_empty))
+                    else -> androidx.compose.foundation.lazy.LazyColumn {
+                        items(rows, key = { it.key.id }) { row ->
+                            val name = row.name ?: stringResource(R.string.sync_unknown_name)
+                            val size = row.size?.let { android.text.format.Formatter.formatShortFileSize(androidx.compose.ui.platform.LocalContext.current, it) }
+                                ?: stringResource(R.string.sync_unknown_size)
+                            val status = row.status(current)
+                            androidx.compose.material3.ListItem(
+                                headlineContent = { Text(name) },
+                                supportingContent = { Text("$size · ${stringResource(status, name)}") },
+                                trailingContent = if (row.canRetry && row.key.id != current?.orderId) {
+                                    { TextButton(enabled = !busy, onClick = { retry(row.key) }) { Text(stringResource(R.string.sync_retry)) } }
+                                } else null,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    )
 }

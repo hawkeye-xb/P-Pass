@@ -284,6 +284,20 @@ final class CompanionOrderStoreTests: XCTestCase {
         }
         sqlite3_close(rawDb)
 
+        // #2508 不迁移展示列：旧开发库明确拒开，重复打开也不能误判为损坏并清空。
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try SQLiteOrderStore(directory: v3Dir.url, clock: clock.function)) { error in
+                XCTAssertEqual((error as? SQLiteError)?.code, SQLITE_SCHEMA)
+            }
+        }
+        // 仅在测试夹具中补列，继续核验既有 v3→v4 的所有数据保留契约。
+        let fixture = try SQLiteDatabase(path: v3Path)
+        for table in ["orders", "companion_orders"] {
+            for column in ["file_name TEXT", "last_error TEXT", "confirmed_at INTEGER"] {
+                try fixture.exec("ALTER TABLE \(table) ADD COLUMN \(column)")
+            }
+        }
+        fixture.close()
         let store = try SQLiteOrderStore(directory: v3Dir.url, clock: clock.function)
         defer { store.close() }
 

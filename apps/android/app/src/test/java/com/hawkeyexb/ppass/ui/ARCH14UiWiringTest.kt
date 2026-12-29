@@ -69,6 +69,8 @@ class ARCH14UiWiringTest {
             override suspend fun remainingSnapshot(): com.hawkeyexb.ppass.backup.flow.RemainingSnapshot = error("unused")
             override suspend fun cancelRemaining(snapshot: com.hawkeyexb.ppass.backup.flow.RemainingSnapshot) { calls += "cancel" }
             override suspend fun restoreSkipped() { calls += "restore" }
+            override fun syncDetails() = emptyList<com.hawkeyexb.ppass.backup.flow.SyncRow>()
+            override suspend fun retryOne(key: com.hawkeyexb.ppass.backup.flow.RetryKey) = false
             override suspend fun retryFailed() { calls += "retry" }
             override fun onMediaChanged() { calls += "media" }
             override fun close() { calls += "close" }

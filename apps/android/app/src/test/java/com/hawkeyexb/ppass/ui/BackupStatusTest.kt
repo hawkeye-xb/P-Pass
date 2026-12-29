@@ -52,7 +52,7 @@ class BackupStatusTest {
     fun working_and_trouble_outrank_pending() {
         // 进行中/失败的优先级高于欠账——进度和失败必须先说。
         assertTrue(statusLineOf(BackupUiState.Sending(2, 9), 54) is StatusLine.Working)
-        assertTrue(statusLineOf(BackupUiState.Trouble("x"), 54) is StatusLine.Trouble)
+        assertTrue(statusLineOf(BackupUiState.Trouble(1), 54) is StatusLine.Trouble)
     }
 
     // ── 缺陷 (b)：时间戳 0 = 从未成功，绝不渲染日期 ────────────────
@@ -124,7 +124,7 @@ class BackupStatusTest {
         assertEquals(HeroSurfaceTone.Neutral, heroSurfaceTone(true, HeroRender.CountsUnreadable, false, BackupUiState.Idle, null, false, false))
         assertEquals(HeroSurfaceTone.Neutral, heroSurfaceTone(true, HeroRender.Unreadable, false, BackupUiState.Idle, null, false, false))
         assertEquals(HeroSurfaceTone.Neutral, heroSurfaceTone(true, HeroRender.Triplet, false, BackupUiState.Idle, zero, true, true))
-        assertEquals(HeroSurfaceTone.Neutral, heroSurfaceTone(true, HeroRender.Triplet, false, BackupUiState.Trouble("err"), done, false, true))
+        assertEquals(HeroSurfaceTone.Neutral, heroSurfaceTone(true, HeroRender.Triplet, false, BackupUiState.Trouble(1), done, false, true))
         assertEquals(HeroSurfaceTone.Neutral, heroSurfaceTone(true, HeroRender.Triplet, false, BackupUiState.AllSafe(10, 0), done, false, false))
 
         // safe：仅 allSafeAllowed 且无等待/进行中/异常
