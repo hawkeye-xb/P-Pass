@@ -915,3 +915,131 @@ extension FlowEngineTests {
         XCTAssertEqual(rig.importer.released.get(), [old.contentHash, photo.hash])
     }
 }
+
+extension FlowEngineTests {
+    func testCooldownCheckpointSurvivesForegroundAndNetworkNoiseWithoutEmptyProbe() async throws {
+        let dir = TempDir()
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), now: { Date(timeIntervalSince1970: 1) })
+        let rig = try Rig(directory: dir, scheduler: scheduler)
+        rig.foreground.set(false)
+        rig.media.precise.set(false)
+        rig.photo(1, generation: 1)
+        rig.importer.onMediaImport.set { d, attempt, _ in d.snapshot.mediaId == mid(1) && attempt == 0 ? .sourceChanged : nil }
+        func longWake() -> Date? {
+            submitter.submitted.get().last { $0.identifier == BackgroundWakePlanner.identifier }?.earliestBeginDate
+        }
+        await rig.start()
+        await rig.trigger()
+        let due = Date(timeIntervalSince1970: 6)
+        XCTAssertEqual(longWake(), due)
+        rig.foreground.set(true)
+        await rig.trigger(.networkChange)
+        await rig.trigger(.appForeground)
+        XCTAssertEqual(rig.probe.calls.get(), 1)
+        XCTAssertEqual(rig.lease.acquires.get(), 1)
+        XCTAssertEqual(rig.sleeps.get(), [])
+        XCTAssertEqual(longWake(), due)
+        rig.photo(2, generation: 2)
+        rig.foreground.set(false)
+        await rig.trigger(.appForeground)
+        XCTAssertEqual(try rig.state(2), .confirmed)
+        XCTAssertEqual(try rig.state(1), .pending)
+        rig.clock.now = 6000
+        await rig.trigger(.mediaChange)
+        XCTAssertEqual(try rig.state(1), .confirmed)
+        XCTAssertEqual(longWake(), Date(timeIntervalSince1970: 18001))
+    }
+}
+
+extension FlowEngineTests {
+    func testCooldownWakeAfterRoundBudgetResumesWithoutExternalTrigger() async throws {
+        let rig = try Rig()
+        rig.photo(1, generation: 1)
+        rig.importer.onMediaImport.set { _, attempt, _ in attempt < 4 ? .sourceChanged : nil }
+        rig.sleepHook.set { [clock = rig.clock] ms in clock.now += ms }
+        await rig.start()
+        await rig.trigger()
+        await eventually { rig.wakeDelays.get() == [60000] }
+        XCTAssertEqual(rig.scheduler.cooldown.get(), 111000)
+        rig.clock.now = 111000
+        rig.wakeGate.release()
+        await eventually { (try? rig.state(1)) == .confirmed }
+        await rig.engine.awaitIdle()
+        XCTAssertNil(rig.scheduler.cooldown.get())
+        XCTAssertEqual(rig.probe.calls.get(), 2)
+        XCTAssertEqual(rig.wakeDelays.get(), [60000])
+    }
+
+    func testCooldownWakePauseResumeAndDisconnect() async throws {
+        let rig = try Rig()
+        rig.foreground.set(false)
+        rig.photo(1, generation: 1)
+        rig.importer.onMediaImport.set { _, _, _ in .sourceChanged }
+        await rig.start()
+        await rig.trigger()
+        XCTAssertEqual(rig.scheduler.cooldown.get(), 6000)
+        let paused = await rig.engine.pause()
+        XCTAssertTrue(paused)
+        XCTAssertNil(rig.scheduler.cooldown.get())
+        rig.foreground.set(true)
+        _ = await rig.engine.resume()
+        await rig.engine.awaitIdle()
+        await eventually { rig.wakeDelays.get() == [5000] }
+        XCTAssertEqual(rig.scheduler.cooldown.get(), 6000)
+        await rig.engine.stopForDisconnect()
+        XCTAssertNil(rig.scheduler.cooldown.get())
+        rig.clock.now = 6000
+        rig.wakeGate.release()
+        XCTAssertEqual(rig.probe.calls.get(), 1)
+    }
+}
+
+extension FlowEngineTests {
+    func testCooldownWakeRestoresOnRestartThenYieldsToNetworkBackoff() async throws {
+        let rig = try Rig()
+        rig.foreground.set(false)
+        rig.photo(1, generation: 1)
+        rig.importer.onMediaImport.set { _, _, _ in .sourceChanged }
+        await rig.start()
+        await rig.trigger()
+        await rig.engine.stopForDisconnect()
+        rig.foreground.set(true)
+        let restarted = rig.makeEngine()
+        await restarted.start()
+        await eventually { rig.wakeDelays.get() == [5000] }
+        rig.autoRule.set(false)
+        await restarted.syncCooldownWake()
+        XCTAssertNil(rig.scheduler.cooldown.get())
+        rig.autoRule.set(true)
+        await restarted.syncCooldownWake()
+        await eventually { rig.wakeDelays.get() == [5000, 5000] }
+        rig.probe.result.set(.unreachable)
+        rig.clock.now = 6000
+        rig.wakeGate.release()
+        await eventually { rig.scheduler.unreachableProbes.get() == 1 }
+        await restarted.awaitIdle()
+        XCTAssertNil(rig.scheduler.cooldown.get())
+        XCTAssertEqual(rig.probe.calls.get(), 2)
+        XCTAssertEqual(rig.wakeDelays.get().count, 2)
+        XCTAssertEqual(try rig.state(1), .pending)
+    }
+
+    func testCooldownWakeCancelRemainingRemovesPendingDeadline() async throws {
+        let rig = try Rig()
+        rig.foreground.set(false)
+        rig.photo(1, generation: 1)
+        rig.importer.onMediaImport.set { _, _, _ in .sourceChanged }
+        await rig.start()
+        await rig.trigger()
+        _ = await rig.engine.pause()
+        let snapshot = try await rig.engine.remainingSnapshot()
+        let cancelled = try await rig.engine.cancelRemaining(snapshot)
+        XCTAssertEqual(cancelled, 1)
+        XCTAssertEqual(try rig.state(1), .skippedByUser)
+        XCTAssertNil(rig.scheduler.cooldown.get())
+        rig.clock.now = 6000
+        await rig.trigger(.networkChange)
+        XCTAssertEqual(rig.probe.calls.get(), 1)
+    }
+}

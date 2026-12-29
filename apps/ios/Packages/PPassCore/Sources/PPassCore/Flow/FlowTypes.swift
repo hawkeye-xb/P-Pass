@@ -529,6 +529,12 @@ public protocol WakeScheduler: AnyObject, Sendable {
     func scheduleWhenConditionsMet(_ reason: WaitReason)
     /// 同步待传积压状态：有积压时挂载夜间插电长任务，清零后取消多余夜间唤醒。
     func setBacklog(_ hasBacklog: Bool)
+    /// 当前范围内最近的变化冷却到期时刻；nil 仅撤掉此唤醒。
+    func setCooldownWake(_ atMs: Int64?)
+}
+
+public extension WakeScheduler {
+    func setCooldownWake(_ atMs: Int64?) {}
 }
 
 // MARK: - 视图

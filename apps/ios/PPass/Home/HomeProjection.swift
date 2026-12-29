@@ -49,7 +49,7 @@ struct FlowFacts: Equatable {
     var inScopeTotal: Int64?
     var failed: Int64 = 0
     var waitingForStability: Int64 = 0
-    var troubleTextKey: String { waitingForStability > 0 ? "state_waiting_for_stability" : "state_trouble" }
+    var troubleTextKey: String { waitingForStability > 0 && failed == waitingForStability ? "state_waiting_for_stability" : "state_trouble" }
     var unfinished: Int64 = 0
     var lastSuccessAt: Int64 = 0
     var lastReachableAt: Int64 = 0

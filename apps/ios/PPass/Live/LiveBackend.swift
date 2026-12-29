@@ -1982,6 +1982,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             throw EntitlementGateError.readOnlyBlocked
         }
         try backend.autoRule.set(on)
+        Task { await backend.engine.syncCooldownWake() }
         backend.logger.log("auto-rule: saved enabled=\(on)")
         if !on {
             Task { await backend.livePhotoBackfill.cancelForUserStop() }

@@ -5798,3 +5798,26 @@ final class ShortTaskWindowTests: XCTestCase {
         XCTAssertNil(tracker.update(cycleGeneration: 2, view: v0, now: t0.addingTimeInterval(7.0)))
     }
 }
+
+extension BackgroundSchedulingTests {
+    func testCooldownWakeMergesWithEarlierProbesConstraintsAndRestoresPlan() {
+        let dir = TempDir()
+        let submitter = RecordingSubmitter()
+        let s = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), now: { self.t0 })
+        s.scheduleUnreachableProbes()
+        let deadline = Int64(t0.timeIntervalSince1970 * 1000) + 5000
+        s.setCooldownWake(deadline)
+        XCTAssertEqual(submitter.last?.earliestBeginDate, t0.addingTimeInterval(5))
+        let restored = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), now: { self.t0 })
+        XCTAssertEqual(restored.plan.cooldownAtMs, deadline)
+        restored.scheduleWhenConditionsMet(.battery)
+        XCTAssertEqual(submitter.last?.reason, .constraintsMet)
+        restored.didRun(.constraintsMet)
+        XCTAssertEqual(submitter.last?.earliestBeginDate, t0.addingTimeInterval(5))
+        restored.setCooldownWake(deadline + 600000)
+        XCTAssertEqual(submitter.last?.reason, .unreachableProbe)
+        restored.setCooldownWake(nil)
+        XCTAssertEqual(restored.plan.probeRung, 0)
+        XCTAssertEqual(submitter.last?.earliestBeginDate, t0.addingTimeInterval(600))
+    }
+}

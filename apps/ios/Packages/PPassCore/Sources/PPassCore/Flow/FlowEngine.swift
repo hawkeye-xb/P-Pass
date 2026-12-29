@@ -37,6 +37,9 @@ public actor FlowEngine {
     /// 手选队列（nil 表示未启用）；取件优先于自动备份，不入对账与计数。
     private let picked: PickedStore?
     /// App 当前在前台；手选 itemProvider 仅在进程存活时有效，只在此时传输。
+    private let cooldownSleep: @Sendable (Int64) async throws -> Void
+    private var cooldownTask: Task<Void, Never>?
+    private var cooldownAtMs: Int64?
     private let backgroundRemainingMs: @Sendable () async -> Int64
     private let isForeground: @Sendable () -> Bool
     /// 「自动备份」规则开关；关时只跑手选队列。
@@ -275,6 +278,7 @@ public actor FlowEngine {
         writeAllowed: @escaping @Sendable () -> Bool = { true },
         onPickedConfirmed: (@Sendable (Bool) async -> Void)? = nil,
         backgroundRemainingMs: @escaping @Sendable () async -> Int64 = { 0 },
+        cooldownSleep: (@Sendable (Int64) async throws -> Void)? = nil,
         sleep: (@Sendable (Int64) async throws -> Void)? = nil
     ) {
         self.store = store
@@ -302,6 +306,7 @@ public actor FlowEngine {
         self.autoRuleEnabled = autoRuleEnabled
         self.writeAllowed = writeAllowed
         self.onPickedConfirmed = onPickedConfirmed
+        self.cooldownSleep = cooldownSleep ?? { try await taskSleepMs($0) }
         self.backgroundRemainingMs = backgroundRemainingMs
         self.sleep = sleep ?? taskSleepMs
         paused = control.paused()
@@ -391,6 +396,52 @@ public actor FlowEngine {
         scheduler.setBacklog(pending > 0 && !paused)
     }
 
+    deinit { cooldownTask?.cancel() }
+
+    private func clearCooldownWake() {
+        cooldownTask?.cancel()
+        cooldownTask = nil
+        cooldownAtMs = nil
+        scheduler.setCooldownWake(nil)
+    }
+
+    /// 订单是唯一真值；唤醒计划只记最近一拍。已到期却没传走的订单交给原有条件/故障唤醒，不立即自触发。
+    public func syncCooldownWake() {
+        guard !control.paused(), writeAllowed(), autoRuleEnabled(), let owner = pairingId() else {
+            return clearCooldownWake()
+        }
+        let now = clock()
+        let next: Int64?
+        do {
+            next = try store.currentInStates([.pending]).lazy.filter {
+                $0.tracksChangingSource && $0.nextRetryAtMs > now && self.inScope($0.bucketId)
+            }.map(\.nextRetryAtMs).min()
+        } catch {
+            log("cooldown: failed to read pending deadlines (\(type(of: error)))")
+            return
+        }
+        guard let next else { return clearCooldownWake() }
+        scheduler.setCooldownWake(next)
+        if cooldownAtMs == next && (cooldownTask != nil) == isForeground() { return }
+        cooldownTask?.cancel()
+        cooldownAtMs = next
+        cooldownTask = nil
+        guard isForeground() else { return }
+        cooldownTask = Task { [weak self, cooldownSleep] in
+            do { try await cooldownSleep(next - now) } catch { return }
+            await self?.cooldownElapsed(next, owner: owner)
+        }
+    }
+
+    private func cooldownElapsed(_ deadline: Int64, owner: String) async {
+        guard !Task.isCancelled, cooldownAtMs == deadline else { return }
+        cooldownTask = nil
+        guard isForeground(), pairingId() == owner, autoRuleEnabled(), writeAllowed(), !control.paused(), clock() >= deadline else {
+            return syncCooldownWake()
+        }
+        await trigger(.foregroundMediaChange)
+    }
+
     private func globalState() -> GlobalState {
         if control.paused() { return .paused }
         if cycleActive { return .running }
@@ -438,6 +489,7 @@ public actor FlowEngine {
     public func start() async {
         if started { return }
         started = true
+        syncCooldownWake()
         // 替被杀进程留下的未闭合轮补记终态（不带计数，由桌面按证据重算）。
         if let abandoned = (try? store.openRoundId()) ?? nil {
             log("round \(abandoned): closing the round a killed process left open")
@@ -599,10 +651,10 @@ public actor FlowEngine {
         }
     }
 
-    /// 暂停仅在备份中有效：写暂停标志 → 退出循环（传输端口同步发 `flow.suspend`）→ 释放租约。
+    /// 暂停在备份中或已登记冷却唤醒时有效：写暂停标志 → 退出循环（传输端口同步发 `flow.suspend`）→ 释放租约。
     @discardableResult
     public func pause() async -> Bool {
-        guard globalState() == .running else {
+        guard globalState() == .running || (cooldownAtMs != nil && !control.paused()) else {
             log("pause ignored: not running (\(globalState().rawValue))")
             return false
         }
@@ -610,6 +662,7 @@ public actor FlowEngine {
         let interrupted = (try? store.openRoundId()) ?? nil
         cycleBox.beginCancel(reason: .userPaused)
         setPausedFlag(true)
+        clearCooldownWake()
         clearPendingTriggers()
         pendingStopReason = nil
         await cancelAndJoinCycle()
@@ -621,6 +674,8 @@ public actor FlowEngine {
 
     /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
+        clearCooldownWake()
+        defer { clearCooldownWake() }
         cycleBox.beginCancel(reason: .disconnected)
         clearPendingTriggers()
         pendingStopReason = nil
@@ -636,6 +691,7 @@ public actor FlowEngine {
     /// 试用到期 / 账本只读时中止当前轮次并抑制后台唤醒，但绝不改写用户的自动备份、暂停偏好或 `hasBacklog` 磁盘事实；
     /// 若暂停 join 期间已恢复可写（如用户激活 7 天宽限）且收到新触发，立即续起新循环避免触发遗留在空转队列。
     public func suspendForReadOnlyEntitlement() async {
+        clearCooldownWake()
         cycleBox.beginCancel(reason: .entitlementBlocked)
         clearPendingTriggers()
         pendingStopReason = nil
@@ -704,6 +760,7 @@ public actor FlowEngine {
         await cancelAndJoinCycle()
         let boundary = Set(snapshot.targets.map { MediaOrder.key($0.mediaId) })
         let inFlight = try store.currentInStates([.transferring]).filter { boundary.contains(MediaOrder.key($0.mediaId)) }
+        defer { syncCooldownWake() }
         let result = try store.cancelRemaining(snapshot.targets, audit: audit(AuditKinds.roundControlled, ["action": "cancel", "skipped": "\(snapshot.count)"]))
         for order in inFlight { await delivery.discardPartial(orderId: order.id, pairingId: order.pairingId) }
         log("cancel: \(result.written) photos skipped (\(result.ordersSkipped) orders, \(result.untouched) settled since the dialog)")
@@ -939,7 +996,10 @@ public actor FlowEngine {
     }
 
     private func runCycle(_ reasons: [TriggerReason], restrictedPickedBatches: Set<UInt64>? = nil) async throws {
-        defer { media.invalidateFolderScan() }
+        defer {
+            media.invalidateFolderScan()
+            syncCooldownWake()
+        }
         let userPresent = reasons.contains { $0.userPresent }
         let reconcile = reasons.contains { $0.reconcile }
         let names = reasons.map(\.rawValue)
@@ -994,7 +1054,7 @@ public actor FlowEngine {
         }
         guard transferWork else {
             log("cycle \(names): nothing to transfer")
-            recovered("nothing left to transfer")
+            if !hasFutureCooldown { recovered("nothing left to transfer") }
             return settle(nil)
         }
         let reach = await probe.probe()
@@ -1096,6 +1156,8 @@ public actor FlowEngine {
 
     /// 退到后台：正在传的是手选的一张且未持有持续后台窗口时打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
     public func onAppBackground() async {
+        cooldownTask?.cancel()
+        cooldownTask = nil
         guard processingPicked else { return }
         guard !lease.allowsPickedInBackground else {
             log("app left the foreground while a picked photo was in flight, but continued background task is active: keeping the loop running")
@@ -1162,12 +1224,16 @@ public actor FlowEngine {
         log("discovery: \(why); G reset to the current position, reconcile scan marked dirty")
     }
 
-    /// 入口：这一轮有没有可能取到东西（不读文件、不走网络）。只为「问桌面还在吗」而申请租约只在兜底轮（[askPresence]）。
+    private var hasFutureCooldown: Bool { cooldownAtMs.map { $0 > clock() } ?? false }
+
+    /// 入口只查元数据，不导入文件、不走网络。只有周期兜底才会单为桌面对账申请租约。
     private func hasWork(reconcile: Bool, askPresence: Bool) async throws -> Bool {
         // 传输中不看范围（在飞时相册被移出范围的那一行还要改待传输 + 丢弃半截）；待传输只算范围内的。
         if try !store.currentInStates([.transferring], afterId: 0, limit: 1).isEmpty { return true }
-        if try store.currentInStates([.pending]).contains(where: { inScope($0.bucketId) }) { return true }
-        if try store.scanState().dirty { return true }
+        // 不精确的 G 每次回前台都会置脏。只有扫描确实找到新素材才需要网络；
+        // 扫描也会刷新封片后的范围键，所以在扫描之后重新查询就绪订单。
+        if try store.scanState().dirty, try await scanStep() != nil { return true }
+        if try store.readyOrders([.pending], afterId: 0, limit: .max, now: clock()).contains(where: { inScope($0.bucketId) }) { return true }
         switch try await discoveryStep() {
         case .item: return true
         case .reset: return true
