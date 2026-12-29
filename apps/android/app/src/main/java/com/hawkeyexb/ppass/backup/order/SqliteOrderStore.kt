@@ -1,15 +1,15 @@
 // ARCH-12 (#416) / ARCH-13 (#417): order 存储的 android.database.sqlite 实现。不引入 Room 等任何新依赖。
 //
 // 这个文件刻意写得「一眼能审完」：每个方法一条或几条手写 SQL，写操作全部包在
-// beginTransaction / setTransactionSuccessful / endTransaction 里。它在 JVM 单测里跑不了
-// （android.database.sqlite 需要真机），契约由 InMemoryOrderStore 在 JVM 上跑，
-// 这份实现由 src/androidTest 下的 SqliteOrderStoreDeviceTest 在设备上跑。
+// beginTransaction / setTransactionSuccessful / endTransaction 里。迁移由 Robolectric 原生 SQLite 覆盖，完整契约另在设备上运行。
 package com.hawkeyexb.ppass.backup.order
 
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
+import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONObject
 
@@ -22,13 +22,12 @@ class SqliteOrderStore private constructor(
         const val DEFAULT_DB_NAME = "backup-orders.db"
 
         /**
-         * v2（#417）：加 QUEUED 状态、`source_missing` 列、审计 outbox 与 meta 表，`pairing_id` 改成 TEXT。
+         * v2（#417）：加 QUEUED 状态、`source_missing` 列、审计 outbox 与 meta 表，`pairing_epoch` 改成 TEXT。
          * v3（#413 三层模型）：状态集合改成 PENDING / TRANSFERRING / CONFIRMED / FAILED / SKIPPED_BY_USER /
          * SKIPPED_SOURCE_MISSING；加跳过名单表（意图）与扫描游标；卷游标列改名 generation。
-         * 测试设备上都是测试数据（#413 契约 §0），升级 = 删表重建，不写数据迁移。
-         * v4（#843）：orders 加 `location_redacted`。**v3→v4 曾只加列、不删表**——已确认的行是「哪些照片传过、
+         * v4（#843）：orders 加 `location_redacted`。v3→v4 只加列、不删表——已确认的行是「哪些照片传过、
          * 传的是哪份字节」的唯一记录，删了会让全部照片重新导入；v3 的行一律记 1（那时 App 没有位置权限，读到的都是抹过的）。
-         * v5（#1117 协议 v3）：`pairing_id` 列改名 `pairing_id`。旧用户不考虑——旧库一律丢弃重建，不搬数据。
+         * v5（#1117 协议 v3）：`pairing_epoch` 改为 `pairing_id`，保留原值和订单编号。
          * v6（#1263）：orders 与 skip_list 加 `date_added_sec`（范围的时间条件）。**v5→v6 只加列、不删表**（同 v3→v4 的理由：
          * 已确认的行是「哪些照片传过」的唯一记录）；老行记 0，「从今天起」时不在范围里，「全部」时照常。
          */
@@ -43,6 +42,13 @@ class SqliteOrderStore private constructor(
         private val ALL_STATES = OrderState.entries.joinToString(",") { "'${it.name}'" }
 
         private val TABLES = listOf("orders", "volume_state", "audit_outbox", "meta", "skip_list")
+
+        private val ORDER_INDEXES = listOf(
+            // (media_id, id)：既是 media_id 索引，也让「每个 media_id 取 id 最大的一行」走索引。
+            "CREATE INDEX orders_media_id ON orders (media_id, id)",
+            "CREATE INDEX orders_content_hash ON orders (content_hash)",
+            "CREATE INDEX orders_state ON orders (state, id)",
+        )
 
         private val SCHEMA = listOf(
             """
@@ -62,10 +68,7 @@ class SqliteOrderStore private constructor(
                 date_added_sec  INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
-            // (media_id, id)：既是 media_id 索引，也让「每个 media_id 取 id 最大的一行」走索引。
-            "CREATE INDEX orders_media_id ON orders (media_id, id)",
-            "CREATE INDEX orders_content_hash ON orders (content_hash)",
-            "CREATE INDEX orders_state ON orders (state, id)",
+            *ORDER_INDEXES.toTypedArray(),
             """
             CREATE TABLE volume_state (
                 volume_name          TEXT    PRIMARY KEY,
@@ -132,11 +135,55 @@ class SqliteOrderStore private constructor(
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            if (oldVersion == 5 && newVersion == 6) {
-                V5_TO_V6.forEach(db::execSQL)
-                return
+            // SQLiteOpenHelper 将整个回调和版本号更新放在同一事务；异常必须向外传播。
+            for (version in oldVersion until newVersion) {
+                when (version) {
+                    3 -> db.execSQL("ALTER TABLE orders ADD COLUMN location_redacted INTEGER NOT NULL DEFAULT 1")
+                    4 -> migrateV4ToV5(db)
+                    5 -> V5_TO_V6.forEach(db::execSQL)
+                    else -> throw SQLiteException("Missing order database migration: $version → ${version + 1}")
+                }
             }
-            recreate(db)
+        }
+
+        // Android 8 的 SQLite 不支持 RENAME COLUMN。固定 v5 的列和状态，避免未来新列混入历史步骤。
+        private fun migrateV4ToV5(db: SQLiteDatabase) {
+            fun scalar(sql: String) = DatabaseUtils.longForQuery(db, sql, null)
+            val sequence = scalar("SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name='orders'")
+            db.execSQL(
+                """CREATE TABLE orders_v5 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    media_id INTEGER NOT NULL,
+                    source_version TEXT NOT NULL,
+                    bucket_id INTEGER NOT NULL,
+                    content_hash TEXT,
+                    state TEXT NOT NULL CHECK (state IN ('PENDING','TRANSFERRING','CONFIRMED','FAILED',
+                        'SKIPPED_BY_USER','SKIPPED_SOURCE_MISSING')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    pairing_id TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    source_missing INTEGER NOT NULL DEFAULT 0,
+                    location_redacted INTEGER NOT NULL DEFAULT 0
+                )""",
+            )
+            db.execSQL(
+                """INSERT INTO orders_v5 (id, media_id, source_version, bucket_id, content_hash, state, attempts,
+                       pairing_id, created_at_ms, updated_at_ms, source_missing, location_redacted)
+                   SELECT id, media_id, source_version, bucket_id, content_hash, state, attempts,
+                       pairing_epoch, created_at_ms, updated_at_ms, source_missing, location_redacted FROM orders""",
+            )
+            if (DatabaseUtils.queryNumEntries(db, "orders_v5") != DatabaseUtils.queryNumEntries(db, "orders")) {
+                throw SQLiteException("Order row count changed during migration")
+            }
+            db.execSQL("DROP TABLE orders")
+            db.execSQL("ALTER TABLE orders_v5 RENAME TO orders")
+            ORDER_INDEXES.forEach(db::execSQL)
+
+            // 已删除的编号也不能复用。空表可能没有序列行，且 sqlite_sequence.name 无唯一约束。
+            val highWater = maxOf(sequence, scalar("SELECT COALESCE(MAX(id), 0) FROM orders"))
+            db.execSQL("DELETE FROM sqlite_sequence WHERE name='orders'")
+            db.execSQL("INSERT INTO sqlite_sequence(name, seq) VALUES ('orders', ?)", arrayOf(highWater))
         }
 
         override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = recreate(db)
