@@ -1012,7 +1012,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             if let explicit = explicitPickedBatchGen {
                 let batchSummary = initialPickedState.summary(forBatchGeneration: explicit)
                 let stillActiveBatch = initialPickedState.batchGeneration == explicit
-                    && (initialPickedState.hasOpen || (batchSummary?.open ?? 0) > 0 || context.hasOpenPicked || context.processingPicked)
+                    && (initialPickedState.hasOpen || (batchSummary?.continuedBatch?.open ?? 0) > 0 || context.hasOpenPicked || context.processingPicked)
                 guard stillActiveBatch else {
                     logger.log("continued task: rejected stale picked submission (requestedBatch=\(explicit) liveBatch=\(initialPickedState.batchGeneration) hasOpen=\(initialPickedState.hasOpen))")
                     return false
@@ -1025,7 +1025,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             if let explicit = explicitPickedBatchGen, explicit > 0 {
                 let batchSummary = initialPickedState.summary(forBatchGeneration: explicit)
                 let isCurrentBatch = initialPickedState.batchGeneration == explicit
-                let batchStillOpen = initialPickedState.hasOpen || (batchSummary?.open ?? 0) > 0
+                let batchStillOpen = initialPickedState.hasOpen || (batchSummary?.continuedBatch?.open ?? 0) > 0
                 if isCurrentBatch && batchStillOpen {
                     boundPickedBatchGen = explicit
                 } else if !isCurrentBatch {
@@ -1367,6 +1367,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let pickedSnapshot = snapshotPickedState()
         let livePickedState = pickedSnapshot.state
         let hasRealPicked = pickedSnapshot.hasReal
+        let picked = picked?.continuedBatch
         let cancelReason = canWrite ? "engine_\(view.state.rawValue)" : "entitlement_blocked"
 
         let submittedIdToCancel: String?
@@ -1389,7 +1390,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             if p.trackedPickedBatchGeneration == nil,
                (picked?.open ?? 0) > 0 || view.processingPicked || livePickedState.hasOpen {
                 p.trackedPickedBatchGeneration = livePickedState.batchGeneration
-                p.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.failed ?? 0
+                p.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.continuedBatch?.failed ?? 0
                 retainTrackedBatchLocked(identifier: p.identifier, batchGeneration: p.trackedPickedBatchGeneration)
             }
             let relevantPickedForPending = relevantPickedSummaryLocked(
@@ -1510,7 +1511,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             if session.trackedPickedBatchGeneration == nil,
                (picked?.open ?? 0) > 0 || view.processingPicked || livePickedState.hasOpen {
                 session.trackedPickedBatchGeneration = livePickedState.batchGeneration
-                session.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.failed ?? 0
+                session.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.continuedBatch?.failed ?? 0
                 retainTrackedBatchLocked(identifier: session.identifier, batchGeneration: session.trackedPickedBatchGeneration)
             }
             let activeSettleReason = Self.effectiveSettleReason(

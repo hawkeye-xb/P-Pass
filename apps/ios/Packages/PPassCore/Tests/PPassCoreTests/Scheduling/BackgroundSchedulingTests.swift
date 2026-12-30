@@ -432,6 +432,40 @@ final class BackgroundSchedulingTests: XCTestCase {
         XCTAssertFalse(windowA.hasContinuedTask)
     }
 
+    func testContinuedInterruptedHistoryDoesNotFailAutoBackup() {
+        let idle = EngineView(state: .idle, doneThisRound: 1)
+        var batch = PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: true)
+        XCTAssertEqual(batch.open, 1)
+        let result = ContinuedBackupPolicy.outcome(for: idle, trackedPicked: batch)
+        XCTAssertEqual(result, .completed)
+        XCTAssertTrue(result.taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(
+            view: idle, hasOpenPicked: false, trackedPicked: batch
+        ), .completed)
+        XCTAssertEqual(ContinuedBackupSnapshot.from(view: idle, picked: batch, includeSettledPicked: true),
+                       ContinuedBackupSnapshot.from(view: idle))
+        let wifi = EngineView(state: .waiting, waitReason: .wifi)
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: wifi, trackedPicked: batch), .waitingNonFault(.wifi))
+
+        batch.interrupted = false
+        let unfinished = ContinuedBackupPolicy.outcome(for: idle, trackedPicked: batch)
+        XCTAssertEqual(unfinished, .failed(nil))
+        XCTAssertFalse(unfinished.taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(
+            view: idle, hasOpenPicked: false, trackedPicked: batch
+        ), .failed(nil))
+        batch.failed = 1
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: idle, trackedPicked: batch), .failed(nil))
+        batch.interrupted = true
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: idle, trackedPicked: batch), .completed)
+    }
+
+    func testContinuedFailureEndsProgressWithoutReportingCompletion() {
+        let display = ContinuedBackupDisplay.terminal(for: .failed(nil), totalItems: 2, currentItemIndex: 2, percent: 50)
+        XCTAssertEqual(display?.phase, .paused)
+        XCTAssertEqual(display?.percent, 50)
+    }
+
     /// #2427 R10 (#8)：手选待传因 Wi-Fi / 电量条件进入等待时必须归类为 `.waitingRequiresForeground`，不承诺普通后台自动继续；仅自动待办时保持 `.waitingNonFault`。
     func testContinuedBackupPolicyDistinguishesWaitingWithOpenPickedFromAutoWait() {
         let pickedSummary = PickedBatchSummary(total: 2, delivered: 1, alreadyThere: 0, failed: 0, interrupted: false)
