@@ -42,6 +42,11 @@ public struct ContinuedBackupContext: Equatable, Sendable {
     }
 }
 
+extension PickedBatchSummary {
+    /// 中断记录只用于首页提示；当前批次即使已结项，也要保留以核对新增失败。
+    package var continuedBatch: Self? { interrupted ? nil : self }
+}
+
 /// 持续后台任务提交准入策略与终态归类。
 public enum ContinuedBackupPolicy {
     /// 仅在已配对且严格当前前台明确用户发起路径（`.foregroundPicked` / `.foregroundUserAction`）返回 `true`；
@@ -77,7 +82,7 @@ public enum ContinuedBackupPolicy {
         }
         switch view.state {
         case .idle:
-            if let picked = trackedPicked, picked.failed > baselinePickedFailed || picked.open > 0 {
+            if let picked = trackedPicked?.continuedBatch, picked.failed > baselinePickedFailed || picked.open > 0 {
                 return .failed(nil)
             }
             return .completed
@@ -89,7 +94,7 @@ public enum ContinuedBackupPolicy {
             }
             switch reason {
             case .wifi, .battery:
-                if (trackedPicked?.open ?? 0) > 0 || hasOpenPicked {
+                if (trackedPicked?.continuedBatch?.open ?? 0) > 0 || hasOpenPicked {
                     return .waitingRequiresForeground(reason)
                 }
                 return .waitingNonFault(reason)
@@ -216,7 +221,7 @@ public struct ContinuedBackupDisplay: Equatable, Sendable {
         self.substage = substage
     }
 
-    /// 构造终态脱敏展示数据（真实故障返回 `nil`）。
+    /// 构造终态脱敏展示数据（故障沿用暂停文案，成功与否仍按 outcome 上报）。
     public static func terminal(
         for outcome: ContinuedBackupOutcome,
         totalItems: Int,
@@ -226,15 +231,13 @@ public struct ContinuedBackupDisplay: Equatable, Sendable {
         switch outcome {
         case .completed:
             return ContinuedBackupDisplay(currentItemIndex: totalItems, totalItems: totalItems, percent: 100, phase: .completed)
-        case .pausedByUser:
+        case .pausedByUser, .failed:
             return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: .paused)
         case .waitingNonFault(let reason):
             let phase: ContinuedBackupDisplayPhase = reason == .disabled ? .paused : .waiting
             return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: phase)
         case .waitingRequiresForeground:
             return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: .waitingRequiresForeground)
-        case .failed:
-            return nil
         }
     }
 }
@@ -333,7 +336,7 @@ public struct ContinuedBackupSnapshot: Equatable, Sendable {
         let pickedConfirmed: Int
         let pickedFailed: Int
         let pickedOpen: Int
-        if let p = picked, scope == .pickedOnly || p.open > 0 || view.processingPicked || includeSettledPicked {
+        if let p = picked?.continuedBatch, scope == .pickedOnly || p.open > 0 || view.processingPicked || includeSettledPicked {
             pickedConfirmed = max(0, p.confirmedCount)
             pickedFailed = max(0, p.failed)
             pickedOpen = max(0, p.open)
@@ -416,6 +419,7 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         lock.lock()
         workScope = .pickedOnly
         sessionHadPicked = true
+        let picked = picked?.continuedBatch
         let total = max(picked?.total ?? 1, 1)
         let confirmed = min(max(picked?.confirmedCount ?? 0, 0), total)
         let settled = min(max(picked?.settled ?? 0, 0), total)
@@ -581,7 +585,7 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         return (totalUnits, totalUnits, display)
     }
 
-    /// 根据引擎终态构造绕过节流的收口展示模型；真实故障返回 `nil`。
+    /// 根据引擎终态构造绕过节流的收口展示模型；故障沿用暂停文案，成功与否仍按 outcome 上报。
     public func terminalDisplay(for outcome: ContinuedBackupOutcome) -> ContinuedBackupDisplay? {
         lock.lock()
         defer { lock.unlock() }
