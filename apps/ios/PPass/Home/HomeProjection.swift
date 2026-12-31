@@ -123,14 +123,8 @@ struct BackupTriplet: Equatable {
 
 enum HomeProjection {
     static func pickedLine(_ batch: PickedBatchSummary?) -> String? {
-        guard let batch, !batch.interrupted, batch.total > 0 else { return nil }
-        if batch.open > 0 { return L.f("picked_progress", batch.settled + 1, batch.total) }
-        return batch.failed > 0 ? L.f("picked_result_failed", batch.failed) : nil
-    }
-
-    static func pickedInterruptedLine(_ batch: PickedBatchSummary?) -> String? {
-        guard let batch, batch.interrupted, batch.notReached > 0 else { return nil }
-        return L.f("picked_interrupted", batch.total, batch.notReached)
+        guard let batch, !batch.interrupted, batch.total > 0, batch.open > 0 else { return nil }
+        return L.f("picked_progress", batch.settled + 1, batch.total)
     }
 
     static func tripletOf(n: Int64, confirmed: Int64, lastSuccessAt: Int64, hasFailedNeedsUser: Bool = false,

@@ -22,8 +22,21 @@ struct GuideFacts: Equatable {
 }
 
 struct UserNotice: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case generic
+        case pickedIncomplete
+    }
+
     let id = UUID()
+    let title: String?
     let message: String
+    let kind: Kind
+
+    init(title: String? = nil, message: String, kind: Kind = .generic) {
+        self.title = title
+        self.message = message
+        self.kind = kind
+    }
 }
 
 @MainActor
@@ -124,6 +137,7 @@ final class AppModel: ObservableObject {
     private var cleanupReviewScheduled = false
     private var cleanupProjectionGeneration: UInt64 = 0
     private var pendingCommandTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingPickedNoticeTask: Task<Void, Never>?
 
     var hasPendingCleanupReviewTask: Bool { cleanupReviewScheduled }
 
@@ -133,9 +147,13 @@ final class AppModel: ObservableObject {
     }
 
     var cameraAuthorized: () -> Bool = { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
+    var isForegroundActive: @MainActor () -> Bool = { LiveBackend.isSystemForegroundActive() }
     var nowMsProvider: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     var cleanupReviewDelayNs: UInt64 = UInt64(ReviewPromptPolicy.cleanupReviewDelayMs) * 1_000_000
     var cleanupReviewSleep: (@Sendable (UInt64) async throws -> Void)?
+    /// 关闭前一条紧急弹窗后等待 UIKit alert 退场动画（~250ms）再弹手选提醒，避免真机合并吞掉二次弹窗。
+    var pickedNoticePresentDelayNs: UInt64 = 300_000_000
+    var pickedNoticeSleep: (@Sendable (UInt64) async throws -> Void)?
     var cleanupReviewRequester: @MainActor () -> Void = {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
@@ -145,9 +163,14 @@ final class AppModel: ObservableObject {
     }
     @Published var resumeToScan = false
 
-    init(backend: Backend, languageStore: AppLanguageStore = AppLanguageStore()) {
+    init(
+        backend: Backend,
+        languageStore: AppLanguageStore = AppLanguageStore(),
+        isForegroundActive: @escaping @MainActor () -> Bool = { LiveBackend.isSystemForegroundActive() }
+    ) {
         self.backend = backend
         self.languageStore = languageStore
+        self.isForegroundActive = isForegroundActive
         let initialLanguage = languageStore.load()
         self.language = initialLanguage
         L.apply(initialLanguage, defaults: languageStore.userDefaults)
@@ -208,6 +231,9 @@ final class AppModel: ObservableObject {
         syncPairingId = backend.engine.syncPairingId
         facts = backend.engine.facts()
         pickedBatch = backend.engine.pickedSummary()
+        if notice?.kind == .pickedIncomplete, !(pickedBatch?.needsUserAlert ?? false) {
+            notice = nil
+        }
         autoRule = backend.engine.autoRule()
         continuedBackupBanner = backend.engine.continuedBackupBanner()
         if let v = facts.view, let id = v.currentOrderId {
@@ -236,6 +262,68 @@ final class AppModel: ObservableObject {
         safeCleanupPeerRole = backend.safeCleanup.peerRole
         safeCleanupDesktopCapability = backend.safeCleanup.desktopCapability
         syncEntitlement()
+        presentPickedIncompleteNoticeIfNeeded()
+    }
+
+    /// 手选批次存在未展示的失败/中断结果、未发系统通知且 App 处于活跃前台时，弹出一次原生 `UserNotice` alert。
+    /// 若当前已有其他紧急提示框，暂不覆盖，等关闭或下次刷新时呈现。
+    func presentPickedIncompleteNoticeIfNeeded() {
+        guard notice == nil else { return }
+        guard pairing != .notPaired else { return }
+        guard isForegroundActive() else { return }
+        guard let summary = pickedBatch, summary.needsUserAlert else { return }
+        let (title, body) = FailureNotifier.pickedIncompleteCopy(for: summary)
+        notice = UserNotice(title: title, message: body, kind: .pickedIncomplete)
+    }
+
+    func dismissNotice(id expectedID: UUID? = nil) {
+        guard let current = notice else { return }
+        if let expectedID, current.id != expectedID { return }
+        let wasPicked = (current.kind == .pickedIncomplete)
+        notice = nil
+        if wasPicked {
+            dismissPickedNotice()
+        } else {
+            schedulePendingPickedNoticePresentation()
+        }
+    }
+
+    private func schedulePendingPickedNoticePresentation() {
+        pendingPickedNoticeTask?.cancel()
+        let delayNs = pickedNoticePresentDelayNs
+        let sleepFn = pickedNoticeSleep ?? { ns in try await Task.sleep(nanoseconds: ns) }
+        pendingPickedNoticeTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                do {
+                    try await sleepFn(delayNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingPickedNoticeTask = nil
+            self.presentPickedIncompleteNoticeIfNeeded()
+        }
+    }
+
+    func waitForPendingPickedNoticePresentation() async {
+        await pendingPickedNoticeTask?.value
+    }
+
+    func dismissPickedNotice() {
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = nil
+        backend.engine.dismissPickedNotice()
+        if notice?.kind == .pickedIncomplete {
+            notice = nil
+        }
+        pickedBatch = backend.engine.pickedSummary()
+    }
+
+    func handleNotificationTap(identifier: String, userInfo: [String: String] = [:]) {
+        guard FailureNotifier.isPickedIncompleteNotification(identifier: identifier, userInfo: userInfo) else { return }
+        AppLog.log("notify: dismissing picked incomplete notice on notification tap")
+        dismissPickedNotice()
     }
 
     func syncEntitlement() {
@@ -1146,6 +1234,8 @@ extension AppModel {
         cleanupReviewTask?.cancel()
         cleanupReviewTask = nil
         cleanupReviewScheduled = false
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = nil
         await backend.pairing.disconnect()
         refresh()
         cleanupProjectionGeneration &+= 1
@@ -1171,6 +1261,8 @@ extension AppModel {
         cleanupReviewTask?.cancel()
         cleanupReviewTask = nil
         cleanupReviewScheduled = false
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = nil
         Task {
             await backend.pairing.clearLocal()
             refresh()

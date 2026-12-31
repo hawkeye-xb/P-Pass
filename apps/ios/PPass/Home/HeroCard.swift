@@ -88,11 +88,6 @@ struct HeroCard: View {
                         .foregroundStyle(PPColor.ink60).padding(.top, 8)
                         .accessibilityIdentifier("pickedStatus")
                 }
-                if let line = HomeProjection.pickedInterruptedLine(app.pickedBatch) {
-                    Text(line).font(PPFont.sans(PPUI.TextSize.statusLine, .medium, relativeTo: .footnote))
-                        .foregroundStyle(PPColor.waiting).padding(.top, 8)
-                        .accessibilityIdentifier("pickedInterrupted")
-                }
             }
             .padding(.top, 6)
             .padding(.bottom, 0)

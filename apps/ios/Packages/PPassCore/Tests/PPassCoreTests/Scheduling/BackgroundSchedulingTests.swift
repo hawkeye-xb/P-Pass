@@ -2942,7 +2942,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
 
         rig.delivery.release()
         await eventually("fast-fail picked session completed") { handle.completions.get().count == 1 }
-        XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 1, alreadyThere: 0, failed: 1, interrupted: false))
+        XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 1, alreadyThere: 0, failed: 1, interrupted: false, incompleteFileNames: ["fastFail.mov"]))
         XCTAssertEqual(handle.completions.get(), [false], "入队后首项快失败绝不得被当作基线吞掉而报 success=true")
         XCTAssertFalse(handle.titles.get().contains { $0.0 == "Backup complete" }, "存在快失败项时绝不得展示 Backup complete 100%")
         XCTAssertEqual(ledger.count, 0)

@@ -695,6 +695,12 @@ final class LiveBackend: @unchecked Sendable {
         continuedBackup.setOnStateChange { [weak self] in
             Task { [weak self] in await self?.refreshEngineState() }
         }
+        picked.setOnBatchSettled { [weak self] generation, summary in
+            guard let self else { return }
+            Task {
+                await self.notifyPickedIncompleteIfNeeded(generation: generation, summary: summary)
+            }
+        }
         entitlementStore.onStateEvaluated = { [weak self] newState, storeKitVerified in
             guard let self else { return }
             let previous = Self.applyEntitlementStateUpdate(
@@ -1067,6 +1073,7 @@ final class LiveBackend: @unchecked Sendable {
         await engine.stopForDisconnect()
         retryLeases.clearAll()
         picked.clearAll()
+        clearDeliveredPickedIncompleteNotification()
 
         let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }
         let rootURL = root.url
@@ -1564,6 +1571,27 @@ final class LiveBackend: @unchecked Sendable {
         )
     }
 
+    func dismissPickedNotice() {
+        picked.dismissNotice()
+        clearDeliveredPickedIncompleteNotification()
+    }
+
+    func clearDeliveredPickedIncompleteNotification() {
+        notificationCenter.removeDeliveredAndPending(identifiers: [FailureNotifier.pickedIncompleteIdentifier])
+    }
+
+    func notifyPickedIncompleteIfNeeded(generation: UInt64, summary: PickedBatchSummary) async {
+        _ = await FailureNotifier.notifyPickedIncompleteIfNeeded(
+            generation: generation,
+            summary: summary,
+            isForegroundActive: { await MainActor.run { Self.isSystemForegroundActive() } },
+            notifyEnabled: { [notifyPrefs] in notifyPrefs.enabled() },
+            markNotified: { [picked] gen in picked.markNotifiedBySystem(ifBatchGeneration: gen) },
+            logger: logger,
+            center: notificationCenter
+        )
+    }
+
     /// 在 `ExecutionWindow` 同一串行边界内原子更新权限只读状态与窗口写资格，消除 `entitlementAccess` 已转只读但持续任务仍凭旧快照开窗的竞态。
     @discardableResult
     static func applyEntitlementStateUpdate(
@@ -2003,6 +2031,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         let items = await Task.detached { PHAssetPayload.allowedImages() }.value
         let receipt = backend.picked.addBatchCapturingReceipt(items)
         guard receipt.added > 0 else { return 0 }
+        backend.clearDeliveredPickedIncompleteNotification()
         let n = backend.picked.summary(forBatchGeneration: receipt.batchGeneration)?.total ?? receipt.total
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
             backend.continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
@@ -2018,11 +2047,13 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func pickedSummary() -> PickedBatchSummary? { backend.picked.summary() }
+    func dismissPickedNotice() { backend.dismissPickedNotice() }
 
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
         let receipt = backend.picked.addBatchCapturingReceipt(items)
         guard receipt.added > 0 else { return 0 }
+        backend.clearDeliveredPickedIncompleteNotification()
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
             backend.continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
             await backend.requestContinuedBackup(

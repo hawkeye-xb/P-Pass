@@ -70,9 +70,16 @@
 "a11y_thumb_video" = "视频";
 "a11y_thumb_photo" = "照片";
 
-/* #1272 挑几张传：照片不复制进 App，只在前台传（PHPicker 的 itemProvider 只在进程存活期间有效）——所以说离开 P-Pass 会暂停。Android 没有这个限制，不说这句。 */
-/* #1272：进程在传输中被杀，句柄（itemProvider）随进程没了、无法续传，只能提示重新挑。Android 靠持久 URI 授权可续传，没有这句。%1$ld = 上次挑的张数，%2$ld = 没传完的张数。 */
-"picked_interrupted" = "上次挑的 %1$ld 张有 %2$ld 张没传完，请重新挑选。";
+/* #2555：手选传输失败/被杀中断改为本地通知或一次性原生弹窗，不再永久残留在首页底部。 */
+"picked_incomplete_failed_title" = "部分手动传输未完成";
+"picked_incomplete_interrupted_title" = "上次手动传输被中断";
+"picked_incomplete_name_separator" = "、";
+"picked_incomplete_failed_body_count" = "有 %1$ld 项未能传到电脑，请重新挑选。";
+"picked_incomplete_failed_body_names" = "有 %1$ld 项未能传到电脑（%2$@），请重新挑选。";
+"picked_incomplete_failed_body_names_more" = "有 %1$ld 项未能传到电脑（%2$@ 等，另有 %3$ld 项），请重新挑选。";
+"picked_incomplete_interrupted_body_count" = "上次手动挑选的 %1$ld 项中有 %2$ld 项未能传完，请重新挑选。";
+"picked_incomplete_interrupted_body_names" = "上次手动挑选的 %1$ld 项中有 %2$ld 项未能传完（%3$@），请重新挑选。";
+"picked_incomplete_interrupted_body_names_more" = "上次手动挑选的 %1$ld 项中有 %2$ld 项未能传完（%3$@ 等，另有 %4$ld 项），请重新挑选。";
 
 /* #1272 B：设置页末尾「更多」二级页入口（存储电脑、断开连接、版本、检查更新）。 */
 "more_label" = "更多";
