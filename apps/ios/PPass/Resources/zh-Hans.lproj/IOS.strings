@@ -164,7 +164,6 @@
 "continued_backup_waiting_foreground_subtitle" = "请返回 P-Pass 继续";
 "hero_continued_backup_prompt_hint" = "锁屏或切出可能中断本次传输";
 "hero_continued_backup_prompt_action" = "后台继续";
-"hero_continued_backup_granted_hint" = "已支持后台传输，可切走或锁屏";
 "hero_continued_backup_refused_hint" = "系统暂未分配后台时间，请保持当前页面继续传输";
 
 /* #2246：iOS 独有 App Store 静默评分轻提示条与「更多」页常驻评分入口（零主动弹窗，不进 Android）。 */

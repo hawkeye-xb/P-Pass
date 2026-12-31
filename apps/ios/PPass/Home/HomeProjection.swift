@@ -140,12 +140,12 @@ enum HomeProjection {
                          pausedByUser: f.paused, remaining: f.remaining, skippedByUser: f.skippedByUser)
     }
 
-    static func backupUiState(_ f: FlowFacts, noAlbums: Bool) -> BackupUiState {
+    static func backupUiState(_ f: FlowFacts, noAlbums: Bool, pickedBatch: PickedBatchSummary? = nil) -> BackupUiState {
         switch f.state {
         case .paused: return .paused
         case .running:
             guard let v = f.view, let file = v.currentFileName ?? v.fetchingFileName else { return .preparing }
-            let (x, y) = roundOrdinal(doneThisRound: v.doneThisRound, pending: v.pending)
+            let (x, y) = transferOrdinal(view: v, pickedBatch: pickedBatch)
             if v.currentFileName == nil, v.fetchingFromICloud {
                 return .fetchingFromICloud(done: x, total: y, currentFile: file, fraction: v.fetchingFraction)
             }
@@ -156,6 +156,16 @@ enum HomeProjection {
         case .idle:
             return idleState(f, noAlbums: noAlbums)
         }
+    }
+
+    /// 手选批次进行中（`open > 0 && !interrupted`）时，进度行第 2 行直接展示手选批次真实序号，
+    /// 避免底部再叠一层重复的 `pickedStatus` 或误显 `1 / 1`。
+    static func transferOrdinal(view: EngineSnapshot, pickedBatch: PickedBatchSummary?) -> (Int, Int) {
+        if let batch = pickedBatch, !batch.interrupted, batch.open > 0, batch.total > 0 {
+            let current = min(max(batch.settled, 0) + 1, batch.total)
+            return (current, batch.total)
+        }
+        return roundOrdinal(doneThisRound: view.doneThisRound, pending: view.pending)
     }
 
     private static func idleState(_ f: FlowFacts, noAlbums: Bool) -> BackupUiState {

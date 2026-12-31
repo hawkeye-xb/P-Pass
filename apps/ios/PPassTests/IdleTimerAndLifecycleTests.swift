@@ -309,6 +309,124 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertEqual(engine.wakeCalls, 0)
     }
 
+    /// #2554：回前台自动续领接缝单测——绝不在普通冷启动/日常回前台偷领配额；
+    /// 仅当上一轮已授权任务因到期或断网置起 `needsReacquire`、回前台活跃且引擎处于未暂停活跃轮次时才消费一次并续领。
+    func testForegroundAutoReacquireFlowOnlyReacquiresAfterAuthorizedInterrupt() async {
+        let activeSnap = FlowEngine.CycleSnapshot(generation: 11, settledGeneration: 10, isActive: true, activeCycleGeneration: 11)
+        let runningView = EngineView(state: .running, pending: 5)
+
+        // 1. 普通冷启动 / 未曾请求过后台任务（needsReacquire == false）：0 提单
+        var submits: [UInt64] = []
+        var marked: [UInt64] = []
+        var clears = 0
+        var consumes = 0
+        let skippedNormal = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: false,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { runningView },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(skippedNormal)
+        XCTAssertEqual(submits, [])
+        XCTAssertEqual(consumes, 0)
+
+        // 2. 非活跃前台：不提单且保留标记等下次真正回前台
+        let notForeground = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: true,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { false },
+            hasRunnableWorkPath: true,
+            readView: { runningView },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(notForeground)
+        XCTAssertEqual(clears, 0)
+        XCTAssertEqual(submits, [])
+
+        // 3. 用户已暂停或整轮已空闲无待办：清零标记且 0 提单
+        let paused = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: true,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { EngineView(state: .paused, pending: 5) },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(paused)
+        XCTAssertEqual(clears, 1)
+        XCTAssertEqual(submits, [])
+
+        let idleEmpty = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: true,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { EngineView(state: .idle, pending: 0) },
+            hasOpenPicked: false,
+            cycleSnapshot: FlowEngine.CycleSnapshot(generation: 11, settledGeneration: 11, isActive: false),
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(idleEmpty)
+        XCTAssertEqual(clears, 2)
+        XCTAssertEqual(submits, [])
+
+        // 4. 满足全部前提：原子消费一次、标显式并恰好续领 1 次
+        var armed = true
+        let ok = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: armed,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { runningView },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { armed = false },
+            consumeReacquire: {
+                guard armed else { return false }
+                armed = false
+                consumes += 1
+                return true
+            },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertFalse(armed)
+        XCTAssertEqual(consumes, 1)
+        XCTAssertEqual(marked, [11])
+        XCTAssertEqual(submits, [11])
+    }
+
     // MARK: - TC-CORE-021
 
     func testEmptySceneStatesRejectedAtLiveMainBoundary() async {
@@ -409,7 +527,15 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         )
-        L.apply(.zh)
+        let suiteName = "IdleTimerAndLifecycleTests.copy.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let languageStore = AppLanguageStore(userDefaults: defaults)
+        languageStore.save(.zh)
+        L.apply(.zh, defaults: defaults)
 
         func hostHeroAndRenderPNG(banner: ContinuedBackupBannerState) throws -> (AppModel, StubBannerEngine, Data) {
             let fake = FakeBackend.make(.allSafe)
@@ -428,7 +554,7 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
             )
             let engine = StubBannerEngine(facts: facts, bannerState: banner)
             let backend = Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine)
-            let app = AppModel(backend: backend)
+            let app = AppModel(backend: backend, languageStore: languageStore)
 
             let host = UIHostingController(rootView: List { HeroCard().environmentObject(app) }.ppList().ppCardSpacing())
             let window = UIWindow(windowScene: scene)
@@ -453,19 +579,19 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
             return (app, engine, png)
         }
 
-        // 1. 真实视图树与像素渲染验证：.hidden / .prompt / .granted / .refused 均成功挂载且渲染像素互不相同
+        // 1. 真实视图树与像素渲染验证：.prompt / .refused 渲染无边框单行轻条；.granted 与 .hidden 一样不追加底行（顶部已有灵动岛）
         let (_, _, hiddenPNG) = try hostHeroAndRenderPNG(banner: .hidden)
         let (promptApp, promptEngine, promptPNG) = try hostHeroAndRenderPNG(banner: .prompt)
         let (_, _, grantedPNG) = try hostHeroAndRenderPNG(banner: .granted)
         let (_, _, refusedPNG) = try hostHeroAndRenderPNG(banner: .refused)
         XCTAssertNotEqual(hiddenPNG, promptPNG, "展开「后台继续」轻条后 HeroCard 渲染像素必须变化")
-        XCTAssertNotEqual(promptPNG, grantedPNG, "进入已生效态后 HeroCard 渲染像素必须变化")
+        XCTAssertNotEqual(promptPNG, grantedPNG, "点击后切到 .granted 收起底条，HeroCard 渲染像素必须变化")
         XCTAssertNotEqual(promptPNG, refusedPNG, "进入拒授态后 HeroCard 渲染像素必须变化")
+        XCTAssertNotEqual(hiddenPNG, refusedPNG, "拒授态底条必须可见")
 
         // 2. SwiftUI 真实文本内容断言（不依赖无头 CI 模拟器的无障碍树是否开启）
         let promptAction = L.s("hero_continued_backup_prompt_action")
         let promptHint = L.s("hero_continued_backup_prompt_hint")
-        let grantedHint = L.s("hero_continued_backup_granted_hint")
         let refusedHint = L.s("hero_continued_backup_refused_hint")
 
         var continueTapped = false
@@ -489,15 +615,16 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         )
         refusedEngine.heroRequestResult = false
         let fakeRefused = FakeBackend.make(.allSafe)
-        let refusedApp = AppModel(backend: Backend(isDemo: true, timeline: fakeRefused.timeline, live: fakeRefused.live, media: fakeRefused.media, pairing: fakeRefused.pairing, engine: refusedEngine))
+        let refusedApp = AppModel(
+            backend: Backend(isDemo: true, timeline: fakeRefused.timeline, live: fakeRefused.live, media: fakeRefused.media, pairing: fakeRefused.pairing, engine: refusedEngine),
+            languageStore: languageStore
+        )
         refusedApp.requestContinuedBackupFromHero()
         await refusedApp.waitForPendingCommands()
         XCTAssertEqual(refusedApp.continuedBackupBanner, .refused)
 
         let grantedStrip = HeroContinuedBackupStripView(state: .granted, requestInFlight: false) {}
-        let grantedTexts = extractSwiftUITexts(in: grantedStrip.body)
-        XCTAssertTrue(grantedTexts.contains(grantedHint), "已生效态应渲染安静提示，实际：\(grantedTexts)")
-        XCTAssertFalse(grantedTexts.contains(promptAction), "已生效态不得再显示引导按钮")
+        XCTAssertTrue(extractSwiftUITexts(in: grantedStrip.body).isEmpty, ".granted 态不再在首页底部渲染重复附加行")
 
         let refusedStrip = HeroContinuedBackupStripView(state: .refused, requestInFlight: false) {}
         let refusedTexts = extractSwiftUITexts(in: refusedStrip.body)
@@ -508,13 +635,128 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertTrue(extractSwiftUITexts(in: hiddenStrip.body).isEmpty)
     }
 
+    /// #2554：底栏去框瘦身与 `.granted` 收口几何回归：
+    /// 1) 1.0× 下 `.prompt` 与 `.refused` 为同高单行无边框提示（< 26pt），1.5× 动态字号自然撑高防重叠/防裁切；
+    /// 2) `.granted` 不渲染底栏，整卡高度与 `.hidden` 严格一致（0pt 跳动）；
+    /// 3) `ContinuedBackupCycleTracker` 在活跃轮次合并 `.appForeground` 递增 `generation` 后仍保持 `isExplicit` / `isRefused` 绑定。
+    func testBorderlessContinuedStripHeightStabilityAndCycleTrackerCoalescing() throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let suiteName = "IdleTimerAndLifecycleTests.strip.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let languageStore = AppLanguageStore(userDefaults: defaults)
+
+        func measureHero(banner: ContinuedBackupBannerState, language: AppLanguage, sizeCategory: ContentSizeCategory) throws -> (cellHeight: CGFloat, stripHeight: CGFloat?) {
+            languageStore.save(language)
+            L.apply(language, defaults: defaults)
+            var measured: [String: CGRect] = [:]
+            let token = NotificationCenter.default.addObserver(
+                forName: Notification.Name("PPassHeroLayoutMeasured"),
+                object: nil,
+                queue: .main
+            ) { note in
+                if let raw = note.userInfo?["frames"] as? [String: NSValue] {
+                    for (k, v) in raw { measured[k] = v.cgRectValue }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            let fake = FakeBackend.make(.allSafe)
+            let facts = FlowFacts(
+                view: EngineSnapshot(
+                    state: .running,
+                    pending: 60,
+                    doneThisRound: 1,
+                    currentFileName: "VID_0001.MOV",
+                    currentOrderId: 1,
+                    currentBytesSent: 10_000_000,
+                    currentTotalBytes: 80_000_000
+                ),
+                confirmed: 10,
+                inScopeTotal: 70
+            )
+            let engine = StubBannerEngine(facts: facts, bannerState: banner)
+            let app = AppModel(
+                backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine),
+                languageStore: languageStore
+            )
+            let host = UIHostingController(
+                rootView: List { HeroCard().environmentObject(app) }
+                    .ppList()
+                    .ppCardSpacing()
+                    .environment(\.sizeCategory, sizeCategory)
+            )
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            layoutAllCollectionViews(in: host.view)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+            let cv = try XCTUnwrap(findCollectionView(in: host.view), "HeroCard 必须渲染在 List(UICollectionView) 内")
+            let cell = try XCTUnwrap(cv.cellForItem(at: IndexPath(item: 0, section: 0)), "HeroCard cell 未实例化")
+            return (cell.frame.height, measured["hero_continued_strip"]?.height)
+        }
+
+        let hidden = try measureHero(banner: .hidden, language: .zh, sizeCategory: .large)
+        let granted = try measureHero(banner: .granted, language: .zh, sizeCategory: .large)
+        let prompt = try measureHero(banner: .prompt, language: .zh, sizeCategory: .large)
+        let refused = try measureHero(banner: .refused, language: .zh, sizeCategory: .large)
+
+        XCTAssertNil(hidden.stripHeight)
+        XCTAssertNil(granted.stripHeight, ".granted 不得在 HeroCard 底部额外渲染附加行")
+        XCTAssertEqual(granted.cellHeight, hidden.cellHeight, accuracy: 1.0, ".granted 与 .hidden 整卡高度必须严格一致（0pt 跳动）")
+
+        let promptH = try XCTUnwrap(prompt.stripHeight, "缺 .prompt 测量框")
+        let refusedH = try XCTUnwrap(refused.stripHeight, "缺 .refused 测量框")
+        XCTAssertLessThan(promptH, 26.0, "去框后单行提示高度应瘦身至 < 26pt（实际=\(promptH)）")
+        XCTAssertEqual(promptH, refusedH, accuracy: 2.0, ".prompt 与 .refused 应保持一致的单行高度（prompt=\(promptH), refused=\(refusedH)）")
+
+        let prompt15x = try XCTUnwrap(try measureHero(banner: .prompt, language: .zh, sizeCategory: .accessibilityMedium).stripHeight)
+        XCTAssertGreaterThan(prompt15x, promptH + 6.0, "1.5× 动态字号下应自然换行撑高防重叠/裁切（1.0x=\(promptH), 1.5x=\(prompt15x)）")
+
+        // 英文模拟器环境复验：.granted 同样 0pt 跳动，且 .prompt 在 1.5× 下自然撑高不裁切
+        let hiddenEn = try measureHero(banner: .hidden, language: .en, sizeCategory: .large)
+        let grantedEn = try measureHero(banner: .granted, language: .en, sizeCategory: .large)
+        let promptEn = try XCTUnwrap(try measureHero(banner: .prompt, language: .en, sizeCategory: .large).stripHeight)
+        let promptEn15x = try XCTUnwrap(try measureHero(banner: .prompt, language: .en, sizeCategory: .accessibilityMedium).stripHeight)
+        XCTAssertEqual(grantedEn.cellHeight, hiddenEn.cellHeight, accuracy: 1.0)
+        XCTAssertGreaterThan(promptEn15x, promptEn + 6.0)
+
+        // ContinuedBackupCycleTracker 活跃轮次合并触发保活验证
+        let tracker = ContinuedBackupCycleTracker()
+        tracker.markExplicit(cycleGeneration: 5)
+        let activeSnap = FlowEngine.CycleSnapshot(generation: 5, settledGeneration: 4, isActive: true, activeCycleGeneration: 5)
+        let coalescedSnap = FlowEngine.CycleSnapshot(generation: 6, settledGeneration: 4, isActive: true, activeCycleGeneration: 5)
+        let nextCycleSnap = FlowEngine.CycleSnapshot(generation: 7, settledGeneration: 6, isActive: true, activeCycleGeneration: 7)
+        XCTAssertTrue(tracker.isExplicit(for: activeSnap))
+        XCTAssertTrue(tracker.isExplicit(for: coalescedSnap), "同活跃轮次合并 .appForeground 递增 generation 后必须维持 isExplicit")
+        XCTAssertFalse(tracker.isExplicit(for: nextCycleSnap), "进入新活跃轮次后不得误继承旧轮次显式标记")
+
+        tracker.markRefused(cycleGeneration: 5)
+        XCTAssertTrue(tracker.isRefused(for: coalescedSnap))
+        XCTAssertFalse(tracker.isRefused(for: nextCycleSnap))
+        tracker.clearRefused(for: coalescedSnap, fallbackGeneration: 6)
+        XCTAssertFalse(tracker.isRefused(for: coalescedSnap))
+    }
+
     func testAllNewContinuedBackupStringsExistAcrossAllFourLanguagesWithNoLeaks() throws {
         let keys = [
             "continued_backup_preparing_subtitle",
             "continued_backup_verifying_subtitle",
             "hero_continued_backup_prompt_hint",
             "hero_continued_backup_prompt_action",
-            "hero_continued_backup_granted_hint",
             "hero_continued_backup_refused_hint",
         ]
         let hanPattern = "[\\u4e00-\\u9fff]"

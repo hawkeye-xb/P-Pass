@@ -67,8 +67,9 @@ public enum ContinuedBackupPolicy {
     /// - 只读/无写权限受限（`!canWrite` / `.entitlementBlocked`）或断连（`.disconnected`）：严禁报 `.completed`，统一按 `.failed(nil)` 收口；
     /// - `.idle`：若本次追踪的手选批次存在新增失败项（`picked.failed > baselinePickedFailed`）或仍有未结项（`picked.open > 0`），必须按 `.failed(nil)` 报失败，严禁虚报 100% 完成；否则正常传完（`success: true`）；
     /// - `.paused`：用户主动暂停，干净收口不亮红叹号（`success: true`）；
-    /// - `.waiting`：仅 `.wifi` / `.battery` / `.disabled` 等非故障策略条件等待干净收口（`success: true`）；
-    ///   其余（含 `.desktopUnreachable`、`.originalUnavailable`、`.executionBlocked` 与存储/协议错误）如实报 `false`。
+    /// - `.waiting`：`.wifi` / `.battery` / `.desktopUnreachable` / `.disabled` 等非故障或瞬时网络等待干净收口（`success: true`），
+    ///   避免关 Wi-Fi 或桌面暂时不可达在灵动岛留下假性黄色叹号；
+    ///   仅真正不可恢复故障（如电脑满盘、权限丢失、断开配对、协议不兼容与存储/错误态）报 `false`。
     public static func outcome(
         for view: EngineView,
         trackedPicked: PickedBatchSummary? = nil,
@@ -93,14 +94,14 @@ public enum ContinuedBackupPolicy {
                 return .failed(nil)
             }
             switch reason {
-            case .wifi, .battery:
+            case .wifi, .battery, .desktopUnreachable:
                 if (trackedPicked?.continuedBatch?.open ?? 0) > 0 || hasOpenPicked {
                     return .waitingRequiresForeground(reason)
                 }
                 return .waitingNonFault(reason)
             case .disabled:
                 return .waitingNonFault(reason)
-            case .executionBlocked, .notPaired, .desktopUnreachable,
+            case .executionBlocked, .notPaired,
                  .desktopStorageFull, .desktopLibraryUnavailable, .desktopStorageError,
                  .desktopInternal, .phoneOutdated, .desktopOutdated,
                  .unexpectedError, .originalUnavailable, .localStorageFull, .sourceUnavailable:

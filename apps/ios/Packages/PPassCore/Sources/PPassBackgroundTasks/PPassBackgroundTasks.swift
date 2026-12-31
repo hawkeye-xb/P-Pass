@@ -609,6 +609,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private var latestPicked: PickedBatchSummary?
     private var settledCycleGeneration: UInt64 = 0
     private var latestViewTerminal = false
+    /// 上一轮用户已授权的 `BGContinuedProcessingTask` 因系统配额到期或瞬时网络等待（`DESKTOP_UNREACHABLE`/`WIFI`）
+    /// 中断时置 `true`，供回前台活跃态自动续领一次新配额；用户暂停、断连、只读受限或整轮传完时清零。
+    private var autoReacquireOnForeground = false
     private var cleanlyCancelledPending: [String: PendingCancelDisposition] = [:]
     private var cleanlyCancelledOrder: [String] = []
     private var cancelledBeforeSubmitReturn: [String] = []
@@ -815,16 +818,75 @@ public final class ContinuedBackupController: @unchecked Sendable {
         isSupported()
     }
 
+    /// 是否存在因系统到期或瞬时断网中断、待回前台自动续领的已授权后台任务标记。
+    public var needsAutoReacquireOnForeground: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return autoReacquireOnForeground
+    }
+
+    /// 原子消费一次回前台自动续领标记，防止并发或重复触发多次提单。
+    public func consumeAutoReacquireOnForeground() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard autoReacquireOnForeground else { return false }
+        autoReacquireOnForeground = false
+        return true
+    }
+
+    /// 显式清除回前台自动续领标记（如暂停、断连或确认无可传待办）。
+    public func clearAutoReacquireOnForeground() {
+        lock.lock()
+        autoReacquireOnForeground = false
+        lock.unlock()
+    }
+
+    private static func isTransientNetworkInterrupt(_ outcome: ContinuedBackupOutcome) -> Bool {
+        switch outcome {
+        case .waitingNonFault(let reason), .waitingRequiresForeground(let reason):
+            return reason == .desktopUnreachable || reason == .wifi
+        case .completed, .pausedByUser, .failed:
+            return false
+        }
+    }
+
+    private func markNeedsAutoReacquireForSystemInterrupt(reason: String) {
+        let canWrite = snapshotCanWrite()
+        lock.lock()
+        if canWrite {
+            autoReacquireOnForeground = true
+        }
+        lock.unlock()
+        if canWrite {
+            logger.log("continued task: armed foreground auto-reacquire (reason=\(reason))")
+        }
+    }
+
     /// 当前轮次是否已持有系统接受的持续后台任务配额（含已提交等待启动、正在打开窗口与已活跃会话）。
     public func hasAcceptedQuota(forCycleGeneration cycleGeneration: UInt64?) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        let engineCycle = target?.engine.cycleSnapshot
         func matches(_ sessionGeneration: UInt64?) -> Bool {
             guard let requested = cycleGeneration, requested > 0,
                   let owned = sessionGeneration, owned > 0 else {
                 return true
             }
-            return owned == requested
+            if owned == requested {
+                return true
+            }
+            // 同一次活跃循环（drain）内合并触发（如回前台 .appForeground）会递增 generation，
+            // 只要 owned 与 requested 同属当前未退出的活跃循环，已有配额仍然有效。
+            if let snap = engineCycle,
+               snap.isActive,
+               snap.activeCycleGeneration > 0,
+               owned >= snap.activeCycleGeneration,
+               owned <= snap.generation,
+               requested >= snap.activeCycleGeneration,
+               requested <= snap.generation {
+                return true
+            }
+            return false
         }
         if let activeSession = active, !activeSession.completion.isClosed, matches(activeSession.cycleGeneration) {
             return true
@@ -1314,6 +1376,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 } else {
                     p.state = .submitted
                     pending = p
+                    autoReacquireOnForeground = false
                     postAction = .active
                 }
             case .cancelRequested(let disposition, let reason):
@@ -1322,6 +1385,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 releaseTrackedBatchLocked(identifier: identifier)
                 postAction = .cancelNow(reason)
             case .submitted:
+                autoReacquireOnForeground = false
                 postAction = .active
             }
         } else {
@@ -1334,7 +1398,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
             let wasCancelledBeforeReturn = cancelledBeforeSubmitReturn.contains(identifier)
             cancelledBeforeSubmitReturn.removeAll { $0 == identifier }
             let isLiveSession = (active?.identifier == identifier) || (launching[identifier] != nil)
-            if !isLiveSession {
+            if isLiveSession {
+                autoReacquireOnForeground = false
+            } else {
                 releaseTrackedBatchLocked(identifier: identifier)
             }
             postAction = .alreadyHandled(launchedNormally: !wasCancelledBeforeReturn)
@@ -1384,6 +1450,14 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let engineSnap = target?.engine.cycleSnapshot
         if let snap = engineSnap, snap.settledGeneration > settledCycleGeneration {
             settledCycleGeneration = snap.settledGeneration
+        }
+        if !canWrite || view.state == .paused {
+            autoReacquireOnForeground = false
+        } else if view.state == .idle,
+                  view.pending <= 0,
+                  !livePickedState.hasOpen,
+                  (picked?.open ?? 0) <= 0 {
+            autoReacquireOnForeground = false
         }
 
         if var p = pending {
@@ -1454,6 +1528,11 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     keepForQueuedNextGeneration = false
                 }
                 if !keepForQueuedNextGeneration {
+                    if Self.isTransientNetworkInterrupt(outcome) {
+                        autoReacquireOnForeground = true
+                    } else if outcome == .completed || outcome == .pausedByUser {
+                        autoReacquireOnForeground = false
+                    }
                     let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPickedForPending)
                     switch p.state {
                     case .submitting:
@@ -1595,6 +1674,83 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
     }
 
+    /// 回到前台 `.active` 时仅撤销陈旧的 `pending` 持续任务请求；
+    /// 若当前轮次仍在活跃传输且 `pending` 明确归属于本轮，保留其配额以免回前台误撤。
+    public func cancelStalePendingOnForeground(reason: String = "foreground_active") {
+        let canWrite = snapshotCanWrite()
+        let pickedSnapshot = snapshotPickedState()
+        let livePickedState = pickedSnapshot.state
+        let hasRealPicked = pickedSnapshot.hasReal
+        let submittedId: String?
+        let deferredId: String?
+        let preservedId: String?
+        lock.lock()
+        guard var p = pending else {
+            lock.unlock()
+            return
+        }
+        let shouldPreserve: Bool
+        if canWrite, let t = target {
+            let engineCycle = t.engine.cycleSnapshot
+            if engineCycle.settledGeneration > settledCycleGeneration {
+                settledCycleGeneration = engineCycle.settledGeneration
+            }
+            let windowStatus = t.window.status
+            let isRunning: Bool
+            let hasActiveWork: Bool
+            if let view = latestView {
+                isRunning = view.state == .running
+                hasActiveWork = IdleTimerInput.hasActiveTransferWork(view: view, hasOpenPicked: livePickedState.hasOpen)
+            } else {
+                isRunning = windowStatus.phase == .running
+                hasActiveWork = windowStatus.current != nil
+                    || windowStatus.fetching != nil
+                    || windowStatus.processingPicked
+                    || livePickedState.hasOpen
+            }
+            shouldPreserve = isRunning
+                && hasActiveWork
+                && isCycleAdmissibleLocked(requestedGeneration: p.cycleGeneration, engineCycle: engineCycle)
+                && isBoundPickedBatchValidLocked(p, pickedState: livePickedState, hasRealPickedState: hasRealPicked)
+        } else {
+            shouldPreserve = false
+        }
+        if shouldPreserve {
+            preservedId = p.identifier
+            submittedId = nil
+            deferredId = nil
+        } else {
+            preservedId = nil
+            switch p.state {
+            case .submitting:
+                p.state = .cancelRequested(.returnedToForeground, reason: reason)
+                pending = p
+                submittedId = nil
+                deferredId = p.identifier
+            case .cancelRequested:
+                submittedId = nil
+                deferredId = nil
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: .returnedToForeground)
+                submittedId = p.identifier
+                deferredId = nil
+                releaseTrackedBatchLocked(identifier: p.identifier)
+            }
+        }
+        lock.unlock()
+        if let id = preservedId {
+            logger.log("continued task: preserved active-round pending on foreground (\(id) reason=\(reason))")
+        } else if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id) reason=\(reason))")
+            notifyStateChange()
+        } else if let id = deferredId {
+            logger.log("continued task: deferred cancel until submit returns (\(id) reason=\(reason))")
+        }
+    }
+
     /// 回到前台等场景撤销尚未启动的 `pending` 持续任务请求（不影响已拉起的活跃会话）。
     public func cancelPending(reason: String = "foreground") {
         let submittedId: String?
@@ -1635,6 +1791,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let activeSession: ActiveSession?
         let launchingSessions: [ActiveSession]
         lock.lock()
+        autoReacquireOnForeground = false
         if var p = pending {
             let relevantPicked = relevantPickedSummaryLocked(
                 trackedBatchGeneration: p.trackedPickedBatchGeneration,
@@ -1687,6 +1844,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let activeSession: ActiveSession?
         let launchingSessions: [ActiveSession]
         lock.lock()
+        autoReacquireOnForeground = false
         if var p = pending {
             let relevantPicked = relevantPickedSummaryLocked(
                 trackedBatchGeneration: p.trackedPickedBatchGeneration,
@@ -1738,6 +1896,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let activeSession: ActiveSession?
         let launchingSessions: [ActiveSession]
         lock.lock()
+        autoReacquireOnForeground = false
         if var p = pending {
             let relevantPicked = relevantPickedSummaryLocked(
                 trackedBatchGeneration: p.trackedPickedBatchGeneration,
@@ -2169,6 +2328,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             handle.progress.completedUnitCount = 0
             handle.setExpirationHandler { [weak self] in
                 guard let win = completion.claimExpiration() else { return }
+                self?.markNeedsAutoReacquireForSystemInterrupt(reason: "expired")
                 self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
                 Task {
                     beforeExpire()
@@ -2177,7 +2337,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     if win.closedOwnLease && !completion.isDone {
                         await t.engine.onLeaseExpired()
                     }
-                    completion.complete(success: false, allowWhenExpired: true)
+                    // 后台 5 分钟配额自然到期属于系统正常时间片收口，报 success: true 避免灵动岛残留假性黄色叹号。
+                    completion.complete(success: true, allowWhenExpired: true)
                     afterExpire()
                 }
             }
@@ -2329,7 +2490,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 handle.progress.totalUnitCount = units
                 handle.progress.completedUnitCount = units
             }
-            if let display = ContinuedBackupDisplay.terminal(
+            if outcome != .pausedByUser,
+               let display = ContinuedBackupDisplay.terminal(
                 for: outcome,
                 totalItems: totalItems,
                 currentItemIndex: currentItemIndex,
@@ -2361,7 +2523,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     session.handle.progress.totalUnitCount = units
                     session.handle.progress.completedUnitCount = units
                 }
-                if let display = ContinuedBackupDisplay.terminal(
+                if outcome != .pausedByUser,
+                   let display = ContinuedBackupDisplay.terminal(
                     for: outcome,
                     totalItems: totalItems,
                     currentItemIndex: currentItemIndex,
@@ -2377,19 +2540,28 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
     private func finishSession(_ session: ActiveSession, outcome: ContinuedBackupOutcome, reason: String) {
         let success = outcome.taskSucceeded
+        lock.lock()
+        if Self.isTransientNetworkInterrupt(outcome) {
+            autoReacquireOnForeground = true
+        } else if outcome == .completed || outcome == .pausedByUser {
+            autoReacquireOnForeground = false
+        }
+        lock.unlock()
         session.completion.complete(success: success, allowWhenExpired: false) { [formatCopy, logger] in
-            let display: ContinuedBackupDisplay?
-            if outcome == .completed {
-                let done = session.tracker.completeAll()
-                session.handle.progress.totalUnitCount = done.totalUnitCount
-                session.handle.progress.completedUnitCount = done.completedUnitCount
-                display = done.display
-            } else {
-                display = session.tracker.terminalDisplay(for: outcome)
-            }
-            if let display {
-                let copy = formatCopy(display)
-                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            if outcome != .pausedByUser {
+                let display: ContinuedBackupDisplay?
+                if outcome == .completed {
+                    let done = session.tracker.completeAll()
+                    session.handle.progress.totalUnitCount = done.totalUnitCount
+                    session.handle.progress.completedUnitCount = done.completedUnitCount
+                    display = done.display
+                } else {
+                    display = session.tracker.terminalDisplay(for: outcome)
+                }
+                if let display {
+                    let copy = formatCopy(display)
+                    session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+                }
             }
             logger.log("continued task: finished (\(session.identifier) reason=\(reason) ok=\(success))")
         }

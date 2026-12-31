@@ -584,7 +584,7 @@ extension AppModel {
 
     var showsMixedAlbumIncomplete: Bool { sourceAvailability.mixedAlbumIncomplete }
 
-    var uiState: BackupUiState { HomeProjection.backupUiState(facts, noAlbums: noAlbums) }
+    var uiState: BackupUiState { HomeProjection.backupUiState(facts, noAlbums: noAlbums, pickedBatch: pickedBatch) }
     var triplet: BackupTriplet? { HomeProjection.triplet(facts, scopeSaved: scope != nil) }
 
     static func backgroundNotice(_ refresh: BackgroundRefreshAvailability, backgroundRequested: Bool) -> BackgroundNotice? {

@@ -83,23 +83,35 @@ public actor FlowEngine {
         public let settledGeneration: UInt64
         public let isActive: Bool
         public let settledReason: CycleSettleReason
+        /// 当前连续活跃循环（单次 `drain()` 生命周期）的起始代次；
+        /// `coalesceTrigger()` 合并触发时仅递增 `generation`，保持 `activeCycleGeneration` 不变。
+        public let activeCycleGeneration: UInt64
+
+        /// 供配额归属、显式标记与轻条防抖锁稳识别当前活跃轮次的稳定键。
+        public var activeCycleKey: UInt64 {
+            if isActive, activeCycleGeneration > 0 { return activeCycleGeneration }
+            return generation
+        }
 
         public init(
             generation: UInt64 = 0,
             settledGeneration: UInt64 = 0,
             isActive: Bool = false,
-            settledReason: CycleSettleReason = .none
+            settledReason: CycleSettleReason = .none,
+            activeCycleGeneration: UInt64 = 0
         ) {
             self.generation = generation
             self.settledGeneration = settledGeneration
             self.isActive = isActive
             self.settledReason = settledReason
+            self.activeCycleGeneration = activeCycleGeneration
         }
     }
 
     private final class CycleStateBox: @unchecked Sendable {
         private let lock = NSLock()
         private var generation: UInt64 = 0
+        private var activeCycleGeneration: UInt64 = 0
         private var settledGeneration: UInt64 = 0
         private var settledReason: CycleSettleReason = .none
         private var explicitCancelReason: CycleSettleReason?
@@ -111,7 +123,8 @@ public actor FlowEngine {
                 generation: generation,
                 settledGeneration: settledGeneration,
                 isActive: isActive,
-                settledReason: settledReason
+                settledReason: settledReason,
+                activeCycleGeneration: activeCycleGeneration
             )
         }
 
@@ -124,6 +137,7 @@ public actor FlowEngine {
             lock.lock(); defer { lock.unlock() }
             explicitCancelReason = nil
             generation &+= 1
+            activeCycleGeneration = generation
             isActive = true
             return generation
         }
@@ -131,6 +145,9 @@ public actor FlowEngine {
         func coalesceTrigger() -> UInt64 {
             lock.lock(); defer { lock.unlock() }
             generation &+= 1
+            if activeCycleGeneration == 0 {
+                activeCycleGeneration = generation
+            }
             isActive = true
             return generation
         }
@@ -194,6 +211,7 @@ public actor FlowEngine {
         func endCycle() {
             lock.lock(); defer { lock.unlock() }
             isActive = false
+            activeCycleGeneration = 0
             if generation > settledGeneration {
                 settledGeneration = generation
                 settledReason = explicitCancelReason ?? .completed
@@ -393,11 +411,11 @@ public actor FlowEngine {
         publish()
     }
 
-    private func setPending(_ n: Int) {
+    private func setPending(_ n: Int, publishNow: Bool = true) {
         pending = max(0, n)
         pendingKnown = true
         syncBacklog()
-        publish()
+        if publishNow { publish() }
     }
 
     private func syncBacklog() {
@@ -1457,6 +1475,9 @@ public actor FlowEngine {
                         let remaining = await backgroundRemainingMs()
                         guard delay < remaining, lease.isHeld() else { return nil }
                     }
+                    if status.current != nil || status.fetching != nil {
+                        setStatus(LoopStatus(phase: .running, processingPicked: status.processingPicked))
+                    }
                     waitBudget -= delay
                     try await sleep(delay)
                     guard clock() >= next else { return nil }
@@ -2141,6 +2162,7 @@ public actor FlowEngine {
                 if !isPicked {
                     log("order \(request.orderId): item failure (\(reason)); retrying once")
                 }
+                clearCurrentForRetry()
                 continue
             case let .pathFailure(reason)
                 where reason != "pairing_changed" && pathRetries < Self.pathFailureRetryDelaysMs.count:
@@ -2153,6 +2175,7 @@ public actor FlowEngine {
                 let backoffMs = Self.pathFailureRetryDelaysMs[pathRetries]
                 pathRetries += 1
                 log("flow path_failure retry: orderId=\(request.orderId) attempt=\(pathRetries)/\(Self.pathFailureRetryDelaysMs.count) reason=\(reason) backoffMs=\(backoffMs)")
+                clearCurrentForRetry()
                 try await sleep(backoffMs)
                 try Task.checkCancellation()
                 switch retryDecision(round: round, requestPairingId: request.pairingId, isPicked: isPicked) {
@@ -2167,6 +2190,13 @@ public actor FlowEngine {
         }
     }
 
+    private func clearCurrentForRetry() {
+        guard status.current != nil else { return }
+        var next = status
+        next.current = nil
+        setStatus(next)
+    }
+
     private var attemptGeneration: UInt64 = 0
 
     private func deliverOnce(_ request: DeliveryRequest, observed: SentBytes? = nil) async throws -> DeliveryOutcome {
@@ -2179,9 +2209,6 @@ public actor FlowEngine {
         defer {
             observed?.setAttempt(nil)
             attemptGeneration &+= 1
-            var next = status
-            next.current = nil
-            setStatus(next)
         }
         do {
             let outcome = try await delivery.deliver(request) { [weak self] bytes in
@@ -2228,10 +2255,6 @@ public actor FlowEngine {
     private func fetchEnded(_ mediaId: String, generation: UInt64) {
         guard activeFetchGeneration == generation else { return }
         activeFetchGeneration = nil
-        guard status.fetching?.mediaId == mediaId else { return }
-        var s = status
-        s.fetching = nil
-        setStatus(s)
     }
 
     private func progressed(_ generation: UInt64, _ bytes: Int64) {
@@ -2253,9 +2276,9 @@ public actor FlowEngine {
         bump()
     }
 
-    /// 这张照片有了结局、离开待办。
+    /// 这张照片有了结局、离开待办；不在项间额外发一帧（下一张 beginFetch 或整轮 settle 会原子发布最新计数，避免旧 current 与新序号错配）。
     private func onSettled() {
-        setPending(pending - 1)
+        setPending(pending - 1, publishNow: false)
     }
 
     // MARK: 对账补传：桌面缺失

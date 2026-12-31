@@ -357,23 +357,28 @@ final class BackgroundSchedulingTests: XCTestCase {
 
     /// #2423：终态分类与未启动 `pending` 撤单策略必须穷尽全量 WaitReason，既不误报红叹号也不误撤待接力队列。
     func testContinuedBackupPolicyOutcomeAndShouldCancelPending() {
-        let nonFaultWaits: Set<WaitReason> = [.wifi, .battery, .disabled]
+        let nonFaultWaits: Set<WaitReason> = [.wifi, .battery, .desktopUnreachable, .disabled]
         for reason in WaitReason.allCases {
             let view = EngineView(state: .waiting, waitReason: reason)
             let outcome = ContinuedBackupPolicy.outcome(for: view)
             if nonFaultWaits.contains(reason) {
-                XCTAssertEqual(outcome, .waitingNonFault(reason), "\(reason.rawValue) 属于非故障策略等待，应干净收口")
+                XCTAssertEqual(outcome, .waitingNonFault(reason), "\(reason.rawValue) 属于非故障策略或瞬时网络等待，应干净收口")
                 XCTAssertTrue(outcome.taskSucceeded)
             } else {
                 XCTAssertEqual(outcome, .failed(reason), "\(reason.rawValue) 属于故障或租约受阻，必须报失败")
                 XCTAssertFalse(outcome.taskSucceeded)
             }
         }
-        // 显式守护 #2308 INV-2 + INV-4 与 iCloud 拉取失败：绝不伪造 success: true
-        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable)), .failed(.desktopUnreachable))
-        XCTAssertFalse(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable)).taskSucceeded)
+        // #2554：瞬时网络等待 .desktopUnreachable 按非故障等待安静收口（success: true），避免灵动岛假性黄叹号；
+        // iCloud 拉取失败与存储/权限/配对故障仍报 .failed（success: false）
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable)), .waitingNonFault(.desktopUnreachable))
+        XCTAssertTrue(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable)).taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable), hasOpenPicked: true), .waitingRequiresForeground(.desktopUnreachable))
+        XCTAssertTrue(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable), hasOpenPicked: true).taskSucceeded)
         XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .originalUnavailable)), .failed(.originalUnavailable))
         XCTAssertFalse(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .originalUnavailable)).taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopStorageFull)), .failed(.desktopStorageFull))
+        XCTAssertFalse(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopStorageFull)).taskSucceeded)
 
         XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .idle)), .completed)
         XCTAssertTrue(ContinuedBackupPolicy.outcome(for: EngineView(state: .idle)).taskSucceeded)
@@ -392,7 +397,7 @@ final class BackgroundSchedulingTests: XCTestCase {
         XCTAssertNil(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .executionBlocked), hasOpenPicked: false), "宽限期到期转 executionBlocked 时必须保留 pending 等待 handleLaunch 接力")
         XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .wifi), hasOpenPicked: false), .waitingNonFault(.wifi))
         XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .wifi), hasOpenPicked: false, hasOpenPickedForWaiting: true), .waitingRequiresForeground(.wifi))
-        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .desktopUnreachable), hasOpenPicked: false), .failed(.desktopUnreachable))
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .desktopUnreachable), hasOpenPicked: false), .waitingNonFault(.desktopUnreachable))
     }
 
     /// #2427 R10 (#5)：未显式实现批次代次校验的 `PickedStore` 默认扩展必须 fail-closed（返回 false / nil），绝不放行限定手选接力。
@@ -860,11 +865,11 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(handle1.progress.completedUnitCount, 460)
         XCTAssertTrue(handle1.titles.get().allSatisfy { !$0.0.contains("IMG_ID_CARD") && !$0.1.contains("IMG_ID_CARD") })
 
-        // 4. 触发 expirationHandler：绝不置 paused，且 CompletionOnce 保证 setTaskCompleted 仅调用 1 次（事件门闩替代固定 sleep）
+        // 4. 触发 expirationHandler：绝不置 paused，以 success: true 安静收口（消灭假性黄叹号），且 CompletionOnce 保证 setTaskCompleted 仅调用 1 次
         handle1.expiration.get()?()
         await eventually("expiration task settled") { afterExpireCount.get() == 1 }
         await rig.engine.awaitIdle()
-        XCTAssertEqual(handle1.completions.get(), [false], "CompletionOnce 必须保证到期与 awaitIdle 竞争时只调一次 setTaskCompleted")
+        XCTAssertEqual(handle1.completions.get(), [true], "自然配额到期必须报 success: true 且仅调一次 setTaskCompleted")
         XCTAssertFalse(window.hasContinuedTask)
         XCTAssertFalse(control.paused(), "expirationHandler 严禁调用 engine.pause()")
         let viewAfterExpire = await rig.engine.view
@@ -1083,7 +1088,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(lateHandleB.completions.get(), [true])
         XCTAssertFalse(window.hasContinuedTask)
 
-        // C. 用户主动暂停（finishForUserPause）立即撤单；迟到拉起刷新暂停文案并报 true
+        // C. 用户主动暂停（finishForUserPause）立即撤单；迟到拉起静默报 true，不刷新「已暂停」标题
         controller.updateProgress(view: EngineView(state: .running, pending: 1, doneThisRound: 0))
         XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
         let reqC = try XCTUnwrap(submitted.get().last)
@@ -1092,8 +1097,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         let lateHandleC = FakeContinuedHandle(identifier: reqC.id)
         reqC.launch(lateHandleC)
         XCTAssertEqual(lateHandleC.completions.get(), [true])
-        XCTAssertEqual(lateHandleC.titles.get().last?.0, "Backup paused")
-        XCTAssertEqual(lateHandleC.titles.get().last?.1, "Resume anytime in P-Pass")
+        XCTAssertTrue(lateHandleC.titles.get().isEmpty, "用户主动暂停不得刷「备份已暂停」标题")
         XCTAssertFalse(window.hasContinuedTask)
 
         // D. .waiting(.executionBlocked) 不误撤，.waiting(.wifi) 立即撤单
@@ -1215,17 +1219,18 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             XCTAssertEqual(handle.progress.completedUnitCount, 460)
             XCTAssertEqual(handle.progress.totalUnitCount, 2_000)
 
+            let titlesBeforePause = handle.titles.get().count
             controller.finishForUserPause()
             XCTAssertEqual(handle.completions.get(), [true])
             XCTAssertEqual(handle.progress.completedUnitCount, 460, "主动暂停不得虚报 100% 进度")
-            XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
-            XCTAssertEqual(handle.titles.get().last?.1, "Resume anytime in P-Pass")
+            XCTAssertEqual(handle.titles.get().count, titlesBeforePause, "用户主动暂停必须静默收口，不得调用 updateTitle 刷「备份已暂停」")
+            XCTAssertNotEqual(handle.titles.get().last?.0, "Backup paused")
             XCTAssertFalse(window.hasContinuedTask)
             rig.delivery.release()
             _ = await rig.engine.pause()
         }
 
-        // 2) 直接调用 rig.engine.pause()：monitor 观察到 finalView.state == .paused 也必须干净收口
+        // 2) 直接调用 rig.engine.pause()：monitor 观察到 finalView.state == .paused 也必须静默收口不刷标题
         do {
             let dir = TempDir()
             let window = ExecutionWindow()
@@ -1256,12 +1261,13 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             req.launch(handle)
             window.setAppActive(false)
 
+            let titlesBeforeDirectPause = handle.titles.get().count
             let paused = await rig.engine.pause()
             XCTAssertTrue(paused)
             await eventually("monitor finished paused session cleanly") { handle.completions.get().count == 1 }
             XCTAssertEqual(handle.completions.get(), [true])
-            XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
-            XCTAssertEqual(handle.titles.get().last?.1, "Resume anytime in P-Pass")
+            XCTAssertEqual(handle.titles.get().count, titlesBeforeDirectPause, "直接暂停收口同样不得调用 updateTitle 刷「备份已暂停」")
+            XCTAssertNotEqual(handle.titles.get().last?.0, "Backup paused")
             XCTAssertFalse(window.hasContinuedTask)
         }
 
@@ -1463,7 +1469,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(lateB.completions.get(), [true])
         XCTAssertFalse(window.hasContinuedTask)
 
-        // C. 提交进行中用户主动暂停（finishForUserPause）
+        // C. 提交进行中用户主动暂停（finishForUserPause）：静默收口，不刷「备份已暂停」标题
         controller.updateProgress(view: EngineView(state: .running, pending: 1, doneThisRound: 0))
         let entryC = runInterleavedCancel(caseName: "userPause") {
             controller.finishForUserPause()
@@ -1471,8 +1477,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         let lateC = FakeContinuedHandle(identifier: entryC.id)
         entryC.launch(lateC)
         XCTAssertEqual(lateC.completions.get(), [true])
-        XCTAssertEqual(lateC.titles.get().last?.0, "Backup paused")
-        XCTAssertEqual(lateC.titles.get().last?.1, "Resume anytime in P-Pass")
+        XCTAssertTrue(lateC.titles.get().isEmpty, "提交中断遇到用户主动暂停时不得刷新暂停标题")
         XCTAssertFalse(window.hasContinuedTask)
 
         // D. 后续新请求必须仍可正常提交（pending 未卡死）
@@ -1537,11 +1542,10 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(beforeWindowEntered.wait(timeout: .now() + 5), .success)
         XCTAssertFalse(window.hasContinuedTask)
 
-        // 并发执行用户主动暂停收口
+        // 并发执行用户主动暂停收口（静默结束，不刷「备份已暂停」标题）
         controller.finishForUserPause()
         XCTAssertEqual(handle.completions.get(), [true])
-        XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
-        XCTAssertEqual(handle.titles.get().last?.1, "Resume anytime in P-Pass")
+        XCTAssertTrue(handle.titles.get().isEmpty, "launching 阶段遇到用户主动暂停不得刷「备份已暂停」标题")
         XCTAssertEqual(ledger.count, 0)
         XCTAssertFalse(window.hasContinuedTask)
 
@@ -1645,7 +1649,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(handle2.completions.get(), [true])
         XCTAssertEqual(ledger.count, 0, "正常完成收口后进程表必须归零")
 
-        // 5. 活跃会话过期收口后归零
+        // 5. 活跃会话过期收口后归零（自然到期报 success: true）
         rig.photo(2, generation: 2)
         rig.delivery.hold.set(true)
         await rig.engine.trigger(.userContinue)
@@ -1657,7 +1661,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         req3.launch(handle3)
         handle3.expiration.get()?()
         await eventually("expiration cleaned ledger") { handle3.completions.get().count == 1 }
-        XCTAssertEqual(handle3.completions.get(), [false])
+        XCTAssertEqual(handle3.completions.get(), [true])
         XCTAssertEqual(ledger.count, 0, "过期收口后进程表必须归零")
     }
 
@@ -5753,6 +5757,292 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             await rig.engine.awaitIdle()
         }
     }
+
+    /// #2554：活跃轮次合并 `.appForeground` 触发递增 `generation` 后，
+    /// 已有 `pending` / `active` 持续后台配额与 `activeCycleKey` 仍归属该活跃轮次，不失配退回 `.prompt`。
+    func testActiveCycleCoalescedAppForegroundRetainsQuotaAndActiveCycleKey() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.photo(1, generation: 1)
+        rig.delivery.hold.set(true)
+        defer { rig.delivery.release() }
+        await rig.start()
+
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            titleThrottleInterval: 60.0
+        )
+        controller.setTarget(engine: rig.engine, window: window)
+
+        window.setAppActive(true)
+        let rawGen1 = await rig.engine.triggerCapturingCycle(.userContinue)
+        let gen1 = try XCTUnwrap(rawGen1)
+        await eventually("delivery held in active cycle", timeout: 3) { rig.delivery.requests.get().count == 1 }
+
+        let snapBefore = rig.engine.cycleSnapshot
+        XCTAssertTrue(snapBefore.isActive)
+        XCTAssertEqual(snapBefore.generation, gen1)
+        XCTAssertEqual(snapBefore.activeCycleGeneration, gen1)
+        XCTAssertEqual(snapBefore.activeCycleKey, gen1)
+
+        let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundUserAction,
+            context: fgCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: gen1
+        ))
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: gen1))
+
+        // 回前台触发 `.appForeground` 合并进仍在运行的活跃轮次，内部 generation 递增但 activeCycleKey 保持不变
+        let startedNew = await rig.engine.trigger(.appForeground)
+        XCTAssertFalse(startedNew)
+        let snapCoalesced = rig.engine.cycleSnapshot
+        XCTAssertTrue(snapCoalesced.isActive)
+        XCTAssertGreaterThan(snapCoalesced.generation, gen1)
+        XCTAssertEqual(snapCoalesced.activeCycleGeneration, gen1)
+        XCTAssertEqual(snapCoalesced.activeCycleKey, gen1)
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: snapCoalesced.generation),
+                      "pending 配额在同活跃轮次合并 .appForeground 后不得因 generation 递增失配")
+
+        // 系统拉起为 active 会话后，再次合并触发也必须持续命中 hasAcceptedQuota
+        let req = try XCTUnwrap(submitted.get().first)
+        let handle = FakeContinuedHandle(identifier: req.id)
+        req.launch(handle)
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: snapCoalesced.generation),
+                      "active 会话在同活跃轮次合并 .appForeground 后必须继续保持 .granted 配额")
+
+        _ = await rig.engine.trigger(.mediaChange)
+        let snapCoalesced2 = rig.engine.cycleSnapshot
+        XCTAssertGreaterThan(snapCoalesced2.generation, snapCoalesced.generation)
+        XCTAssertEqual(snapCoalesced2.activeCycleKey, gen1)
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: snapCoalesced2.generation))
+
+        // 放行完成整轮后，活跃轮次收口，新轮次不再误继承旧配额
+        rig.delivery.release()
+        await eventually("continued task finished after round completion", timeout: 3) { handle.completions.get().count == 1 }
+        await rig.engine.awaitIdle()
+        XCTAssertFalse(controller.hasAcceptedQuota(forCycleGeneration: snapCoalesced2.generation + 1))
+    }
+
+    /// #2554：回前台 `.active` 调用 `cancelStalePendingOnForeground` 时，
+    /// 活跃传输轮次归属的 `pending` 必须保留；空闲、暂停、等待或只读态的陈旧 `pending` 仍正常撤销。
+    func testCancelStalePendingOnForegroundPreservesActiveRoundAndCancelsInactive() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.photo(1, generation: 1)
+        rig.delivery.hold.set(true)
+        defer { rig.delivery.release() }
+        await rig.start()
+
+        let canWrite = Locked(true)
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let cancelledIds = Locked<[String]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            cancelIdentifier: { id in cancelledIds.update { $0.append(id) } },
+            titleThrottleInterval: 60.0
+        )
+        controller.setTarget(engine: rig.engine, window: window, canWrite: { canWrite.get() })
+
+        window.setAppActive(true)
+        let rawGen1 = await rig.engine.triggerCapturingCycle(.userContinue)
+        let gen1 = try XCTUnwrap(rawGen1)
+        await eventually("active round delivery held", timeout: 3) { rig.delivery.requests.get().count == 1 }
+
+        let activeView = await rig.engine.view
+        XCTAssertEqual(activeView.state, .running)
+        controller.updateProgress(view: activeView)
+
+        let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundUserAction,
+            context: fgCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: gen1
+        ))
+        let req1 = try XCTUnwrap(submitted.get().last)
+
+        // 1. 活跃传输中回前台：保留归属本轮的 pending，绝不撤销
+        controller.cancelStalePendingOnForeground(reason: "foreground_active")
+        XCTAssertTrue(cancelledIds.get().isEmpty, "活跃传输轮次中回前台不得误撤本轮 pending 配额")
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: gen1))
+
+        // 2. 即便已先合并 .appForeground 触发，活跃轮次中回前台同样保留本轮 pending
+        _ = await rig.engine.trigger(.appForeground)
+        controller.cancelStalePendingOnForeground(reason: "foreground_active")
+        XCTAssertTrue(cancelledIds.get().isEmpty)
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: rig.engine.cycleSnapshot.generation))
+
+        // 3. 引擎已暂停后回前台：陈旧 pending 必须正常撤销
+        let didPause = await rig.engine.pause()
+        XCTAssertTrue(didPause)
+        controller.cancelStalePendingOnForeground(reason: "foreground_active")
+        XCTAssertEqual(cancelledIds.get(), [req1.id])
+        XCTAssertFalse(controller.hasAcceptedQuota(forCycleGeneration: gen1))
+
+        // 4. 恢复后放行进入空闲态（无活跃轮次）时若有陈旧 pending，回前台必须撤销
+        let rawGen2 = await rig.engine.resumeCapturingCycle()
+        let gen2 = try XCTUnwrap(rawGen2)
+        await eventually("resumed round delivery held", timeout: 3) { rig.delivery.requests.get().count == 2 }
+        controller.updateProgress(view: await rig.engine.view)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundUserAction,
+            context: fgCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: gen2
+        ))
+        let req2 = try XCTUnwrap(submitted.get().last)
+        rig.delivery.release()
+        await rig.engine.awaitIdle()
+        controller.cancelStalePendingOnForeground(reason: "foreground_active")
+        XCTAssertEqual(cancelledIds.get().last, req2.id, "空闲态回前台必须撤销陈旧 pending")
+    }
+
+    /// #2554：后台 5 分钟配额到期与瞬时断网（`.desktopUnreachable` / `.wifi`）均报 `success: true` 安静收口，
+    /// 置起 `needsAutoReacquireOnForeground` 供回前台恢复时自动续领一次；
+    /// 用户主动暂停、断开配对、整轮传完或从未申请过后台任务时绝不置起或残留该标记。
+    func testExpirationAndTransientNetworkInterruptFinishTrueAndDriveForegroundAutoReacquire() async throws {
+        // 1. 系统配额到期：释放租约、不置 paused、报 success: true、不刷标题、置起自动续领并在回前台恢复时消费一次
+        do {
+            let dir = TempDir()
+            let control = FlowControlStore(directory: dir.url)
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)_expire", control: control, directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.photo(2, generation: 2)
+            rig.delivery.hold.set(true)
+            defer { rig.delivery.release() }
+            await rig.start()
+
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                titleThrottleInterval: 60.0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+            XCTAssertFalse(controller.needsAutoReacquireOnForeground, "从未请求过后台任务时绝不得置起自动续领")
+
+            window.setAppActive(true)
+            let rawGen1 = await rig.engine.triggerCapturingCycle(.userContinue)
+            let gen1 = try XCTUnwrap(rawGen1)
+            await eventually("photo 1 held in flight", timeout: 3) { rig.delivery.requests.get().count == 1 }
+
+            let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 2, processingPicked: false, hasOpenPicked: false)
+            XCTAssertTrue(controller.request(
+                origin: .foregroundUserAction,
+                context: fgCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0),
+                cycleGeneration: gen1
+            ))
+            let req1 = try XCTUnwrap(submitted.get().last)
+            let handle1 = FakeContinuedHandle(identifier: req1.id)
+            req1.launch(handle1)
+            window.setAppActive(false)
+
+            let titlesBeforeExpire = handle1.titles.get().count
+            handle1.expiration.get()?()
+            await eventually("expiration completed with success true", timeout: 3) { handle1.completions.get().count == 1 }
+            await rig.engine.awaitIdle()
+
+            XCTAssertEqual(handle1.completions.get(), [true], "配额到期必须报 success: true 消灭假性黄叹号")
+            XCTAssertEqual(handle1.titles.get().count, titlesBeforeExpire, "配额到期直接安静收口，不额外刷屏改标题")
+            XCTAssertFalse(window.hasContinuedTask)
+            XCTAssertFalse(control.paused(), "配额到期绝不置 paused=true")
+            let viewAfterExpire = await rig.engine.view
+            XCTAssertEqual(viewAfterExpire.waitReason, .executionBlocked)
+            XCTAssertTrue(controller.needsAutoReacquireOnForeground, "已授权后台任务到期后必须置起回前台自动续领标记")
+
+            // 回前台恢复传输：消费一次标记并续领新配额
+            window.setAppActive(true)
+            await rig.engine.onAppForeground()
+            await eventually("resumed foreground delivery held", timeout: 3) { rig.delivery.requests.get().count >= 2 }
+            let resumedGen = rig.engine.cycleSnapshot.generation
+            XCTAssertTrue(rig.engine.cycleSnapshot.isActive)
+            XCTAssertTrue(controller.consumeAutoReacquireOnForeground(), "回前台首次必须消费自动续领标记")
+            XCTAssertFalse(controller.consumeAutoReacquireOnForeground(), "二次消费必须返回 false 防重复提交")
+            XCTAssertTrue(controller.request(
+                origin: .foregroundUserAction,
+                context: fgCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0),
+                cycleGeneration: resumedGen
+            ))
+            let req2 = try XCTUnwrap(submitted.get().last)
+            let handle2 = FakeContinuedHandle(identifier: req2.id)
+            req2.launch(handle2)
+            rig.delivery.release()
+            await eventually("second continued task completed cleanly", timeout: 3) { handle2.completions.get().count == 1 }
+            await rig.engine.awaitIdle()
+            XCTAssertEqual(handle2.completions.get(), [true])
+            XCTAssertFalse(controller.needsAutoReacquireOnForeground, "整轮传完后自动续领标记必须清零")
+        }
+
+        // 2. 瞬时断网（.waiting(.desktopUnreachable)）报 success: true 并置起自动续领；随后用户主动暂停或断连必须清零
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)_unreachable", directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.delivery.hold.set(true)
+            rig.delivery.script.update { script in
+                for _ in 0..<3 { script.append { _ in .pathFailure("wifi_off") } }
+            }
+            defer { rig.delivery.release() }
+            await rig.start()
+
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                titleThrottleInterval: 60.0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+
+            window.setAppActive(true)
+            let rawGen = await rig.engine.triggerCapturingCycle(.userContinue)
+            let gen = try XCTUnwrap(rawGen)
+            await eventually("unreachable test delivery held", timeout: 3) { rig.delivery.requests.get().count == 1 }
+
+            let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+            XCTAssertTrue(controller.request(
+                origin: .foregroundUserAction,
+                context: fgCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                cycleGeneration: gen
+            ))
+            let req = try XCTUnwrap(submitted.get().last)
+            let handle = FakeContinuedHandle(identifier: req.id)
+            req.launch(handle)
+            window.setAppActive(false)
+
+            rig.delivery.release()
+            await eventually("desktopUnreachable finished continued session cleanly", timeout: 3) { handle.completions.get().count == 1 }
+            XCTAssertEqual(handle.completions.get(), [true], ".waiting(.desktopUnreachable) 必须报 success: true")
+            XCTAssertTrue(controller.needsAutoReacquireOnForeground, "瞬时断网中断已授权后台任务后必须置起自动续领标记")
+
+            // 用户主动暂停后必须清除自动续领标记
+            controller.finishForUserPause()
+            XCTAssertFalse(controller.needsAutoReacquireOnForeground, "用户主动暂停后绝不得保留自动续领标记")
+        }
+    }
 }
 #endif
 
@@ -6305,6 +6595,83 @@ final class ShortTaskWindowTests: XCTestCase {
         // 结束进入 .idle 自动清零，新轮次重算
         XCTAssertNil(tracker.update(cycleGeneration: 1, view: EngineView(state: .idle), now: t0.addingTimeInterval(6.0)))
         XCTAssertNil(tracker.update(cycleGeneration: 2, view: v0, now: t0.addingTimeInterval(7.0)))
+    }
+
+    /// #2554：首页「后台继续」轻条 3 秒持续防抖 + 本轮单调锁稳（纯注入时钟、零 sleep）：
+    /// - 短于 3 秒的自动纯哈希脉冲或中断脉冲绝不弹 `.prompt`；
+    /// - 持续活跃满 3 秒且达标后弹出 `.prompt`，跨过 50 张 / 50 MiB / 20 秒 ETA 边界仍锁稳不闪灭；
+    /// - 同轮仅允许单向升级（`.prompt` -> `.refused` / `.granted`），离开 `.running` 后重置。
+    func testContinuedBackupBannerTrackerDebouncesAndLatchesPerRound() {
+        var tracker = ContinuedBackupBannerTracker()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let autoHeavy = ContinuedBackupBannerInput(
+            isSupportedOS: true,
+            isPaired: true,
+            canWrite: true,
+            engineState: .running,
+            hasActiveTransferWork: true,
+            initiatedByExplicitUserAction: false,
+            hasContinuedTaskQuota: false,
+            systemRefusedThisRound: false,
+            remainingItems: 500,
+            currentFileBytes: 60 * 1024 * 1024,
+            estimatedRemainingSeconds: 45.0
+        )
+
+        // 1. 0.0s ~ 2.9s 持续防抖期内始终保持 .hidden（过滤 500 张秒过哈希去重脉冲）
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0), .hidden)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0.addingTimeInterval(1.5)), .hidden)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0.addingTimeInterval(2.99)), .hidden)
+
+        // 中途若活跃工作归零，防抖计时重置
+        var noWork = autoHeavy; noWork.hasActiveTransferWork = false
+        XCTAssertEqual(tracker.evaluate(noWork, cycleGeneration: 1, now: t0.addingTimeInterval(3.0)), .hidden)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0.addingTimeInterval(4.0)), .hidden)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0.addingTimeInterval(6.9)), .hidden)
+
+        // 2. 连续活跃传输满 3.0s（4.0s -> 7.0s）后发出 .prompt
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0.addingTimeInterval(7.0)), .prompt)
+
+        // 3. 锁稳：剩余项降到 49（<50）、当前文件降到 1 MiB（<50 MiB）、ETA 降到 10s（<=20s）仍稳在 .prompt 不闪灭
+        let belowAllThresholds = ContinuedBackupBannerInput(
+            isSupportedOS: true,
+            isPaired: true,
+            canWrite: true,
+            engineState: .running,
+            hasActiveTransferWork: true,
+            initiatedByExplicitUserAction: false,
+            hasContinuedTaskQuota: false,
+            systemRefusedThisRound: false,
+            remainingItems: 49,
+            currentFileBytes: 1 * 1024 * 1024,
+            estimatedRemainingSeconds: 10.0
+        )
+        XCTAssertEqual(tracker.evaluate(belowAllThresholds, cycleGeneration: 1, now: t0.addingTimeInterval(8.0)), .prompt)
+
+        // 4. 同轮单向升级：.prompt -> .refused -> .granted，绝不倒退
+        var refused = belowAllThresholds; refused.systemRefusedThisRound = true
+        XCTAssertEqual(tracker.evaluate(refused, cycleGeneration: 1, now: t0.addingTimeInterval(9.0)), .refused)
+        XCTAssertEqual(tracker.evaluate(belowAllThresholds, cycleGeneration: 1, now: t0.addingTimeInterval(10.0)), .refused)
+
+        var granted = belowAllThresholds; granted.hasContinuedTaskQuota = true
+        XCTAssertEqual(tracker.evaluate(granted, cycleGeneration: 1, now: t0.addingTimeInterval(11.0)), .granted)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 1, now: t0.addingTimeInterval(12.0)), .granted)
+
+        // 5. 离开 .running（.idle / .paused / .waiting / 只读 / 未配对）立刻重置
+        var idle = autoHeavy; idle.engineState = .idle
+        XCTAssertEqual(tracker.evaluate(idle, cycleGeneration: 1, now: t0.addingTimeInterval(13.0)), .hidden)
+
+        // 新一轮重新走 3 秒防抖
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 2, now: t0.addingTimeInterval(14.0)), .hidden)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 2, now: t0.addingTimeInterval(17.0)), .prompt)
+
+        var paused = autoHeavy; paused.engineState = .paused
+        XCTAssertEqual(tracker.evaluate(paused, cycleGeneration: 2, now: t0.addingTimeInterval(18.0)), .hidden)
+        var waiting = autoHeavy; waiting.engineState = .waiting
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 3, now: t0.addingTimeInterval(19.0)), .hidden)
+        XCTAssertEqual(tracker.evaluate(autoHeavy, cycleGeneration: 3, now: t0.addingTimeInterval(22.0)), .prompt)
+        XCTAssertEqual(tracker.evaluate(waiting, cycleGeneration: 3, now: t0.addingTimeInterval(23.0)), .hidden)
     }
 }
 

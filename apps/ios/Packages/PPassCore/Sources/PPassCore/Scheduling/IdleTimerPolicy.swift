@@ -151,6 +151,8 @@ public enum ContinuedBackupBannerProjection {
     public static let remainingItemsThreshold: Int = 50
     public static let singleFileBytesThreshold: Int64 = 50 * 1024 * 1024
     public static let estimatedRemainingSecondsThreshold: TimeInterval = 20.0
+    /// 自动轮次触发 `.prompt` 前必须持续存在活跃传输工作的最短时长（秒），用于过滤秒过扫描与短哈希去重脉冲。
+    public static let promptSustainedActiveSeconds: TimeInterval = 3.0
 
     public static func meetsPromptThreshold(
         remainingItems: Int,
@@ -190,6 +192,96 @@ public enum ContinuedBackupBannerProjection {
             return .prompt
         }
         return .hidden
+    }
+}
+
+/// 首页持续后台轻条的 3 秒持续防抖 + 本轮单调锁稳状态机（纯值类型、可注入时钟）：
+/// - 自动触发的非显式轮次必须持续存在活跃传输工作满 `3.0` 秒才允许发出 `.prompt`；
+/// - 一旦当前活跃轮次发出任意非 `.hidden` 状态（`.prompt` / `.refused` / `.granted`），
+///   在本轮运行期内锁稳保持，仅允许单向升级（`.prompt` -> `.refused` / `.granted`，`.refused` -> `.granted`）；
+/// - 仅当离开 `.running`（进入 `.idle` / `.paused` / `.waiting`）或失去资格（断连/只读/不支持）或切换新活跃轮次时重置。
+public struct ContinuedBackupBannerTracker: Equatable, Sendable {
+    private var trackedCycleKey: UInt64 = 0
+    private var activeWorkStartedAt: Date?
+    private var latchedState: ContinuedBackupBannerState = .hidden
+
+    public init() {}
+
+    public mutating func reset() {
+        trackedCycleKey = 0
+        activeWorkStartedAt = nil
+        latchedState = .hidden
+    }
+
+    public mutating func evaluate(
+        _ input: ContinuedBackupBannerInput,
+        cycleGeneration: UInt64,
+        now: Date
+    ) -> ContinuedBackupBannerState {
+        guard input.isSupportedOS,
+              input.isPaired,
+              input.canWrite,
+              input.engineState == .running else {
+            reset()
+            return .hidden
+        }
+
+        if cycleGeneration != trackedCycleKey {
+            trackedCycleKey = cycleGeneration
+            activeWorkStartedAt = nil
+            latchedState = .hidden
+        }
+
+        if input.hasActiveTransferWork {
+            if let started = activeWorkStartedAt {
+                if now < started {
+                    activeWorkStartedAt = now
+                }
+            } else {
+                activeWorkStartedAt = now
+            }
+        } else {
+            activeWorkStartedAt = nil
+        }
+
+        let candidate: ContinuedBackupBannerState
+        if input.hasContinuedTaskQuota, input.hasActiveTransferWork || latchedState != .hidden {
+            candidate = .granted
+        } else if input.systemRefusedThisRound, input.hasActiveTransferWork || latchedState != .hidden {
+            candidate = .refused
+        } else if !input.initiatedByExplicitUserAction,
+                  input.hasActiveTransferWork,
+                  ContinuedBackupBannerProjection.meetsPromptThreshold(
+                    remainingItems: input.remainingItems,
+                    currentFileBytes: input.currentFileBytes,
+                    estimatedRemainingSeconds: input.estimatedRemainingSeconds
+                  ) {
+            let elapsed = activeWorkStartedAt.map { now.timeIntervalSince($0) } ?? 0
+            candidate = elapsed >= ContinuedBackupBannerProjection.promptSustainedActiveSeconds ? .prompt : .hidden
+        } else {
+            candidate = .hidden
+        }
+
+        if Self.rank(candidate) > Self.rank(latchedState) {
+            latchedState = candidate
+        }
+        return latchedState
+    }
+
+    /// 若当前正处于未锁稳的自动轮次 3 秒防抖窗口内，返回还需等待的剩余秒数；否则返回 `nil`。
+    public func remainingPromptDebounceSeconds(now: Date) -> TimeInterval? {
+        guard latchedState == .hidden, let started = activeWorkStartedAt else { return nil }
+        let remaining = ContinuedBackupBannerProjection.promptSustainedActiveSeconds - max(0, now.timeIntervalSince(started))
+        return remaining > 0 ? remaining : nil
+    }
+
+    private static func rank(_ state: ContinuedBackupBannerState) -> Int {
+        switch state {
+        case .hidden: return 0
+        case .prompt: return 1
+        case .refused: return 2
+        case .granted: return 3
+        }
     }
 }
 

@@ -142,7 +142,6 @@
 "continued_backup_waiting_foreground_subtitle" = "P-Passに戻ると再開します";
 "hero_continued_backup_prompt_hint" = "ロックやアプリ切替で転送が中断される場合があります";
 "hero_continued_backup_prompt_action" = "バックグラウンド続行";
-"hero_continued_backup_granted_hint" = "バックグラウンド転送が有効です。画面を閉じても続けられます。";
 "hero_continued_backup_refused_hint" = "バックグラウンド実行が割り当てられませんでした。このまま画面を開いてお待ちください。";
 
 "review_prompt_banner_body" = "%ld 枚の写真をバックアップしました。お役に立てたら、ぜひレビューをお寄せください。";
