@@ -64,7 +64,7 @@
 
   {#if view.step === 1}
     <div class="flex flex-col gap-4">
-      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ui.wizard_library_title")}</h2>
+      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none">{t("ui.wizard_library_title")}</h2>
       <p class="m-0 text-[15px] leading-[1.7] text-ink-60">{t("ui.wizard_library_body_mac")}</p>
       <div class="flex items-center gap-[10px]">
         <code class="flex-1 rounded-xl bg-paper px-4 py-[13px] font-mono text-[14px] text-ink-60 break-all">{view.libraryDir}</code>
@@ -82,7 +82,7 @@
     </div>
   {:else if view.step === 2}
     <div class="flex flex-col gap-4">
-      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ui.wizard_sleep_title")}</h2>
+      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none">{t("ui.wizard_sleep_title")}</h2>
       <p class="m-0 text-[15px] leading-[1.7] text-ink-60">{t("ui.wizard_sleep_body")}</p>
       {#if power?.kind === "never"}
         <div class="flex items-center gap-3 rounded-xl bg-paper px-[18px] py-[14px]">
@@ -124,7 +124,7 @@
     </div>
   {:else if view.step === 3}
     <div class="flex flex-col gap-4">
-      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ui.wizard_service_title")}</h2>
+      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none">{t("ui.wizard_service_title")}</h2>
       <p class="m-0 text-[15px] leading-[1.7] text-ink-60">{t("ui.wizard_service_body")}</p>
       <!-- 启动 daemon 后系统会分别弹出开机自启通知与本地网络授权（显示进程名 ppf-daemon），拒绝直连后仍可经中继互通。 -->
       <div class="rounded-xl bg-paper">
