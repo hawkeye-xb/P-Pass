@@ -1,0 +1,3 @@
+Three-stage backup progress, pending details, and item retry.
+Batch checks before cleanup; smoother pause retry and folder import.
+Fixed backup record and scan progress loss on version upgrades.

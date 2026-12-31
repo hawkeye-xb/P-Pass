@@ -1,0 +1,3 @@
+Fixed large video and connection drops; dedup and index reconcile check disk.
+Fixed in-app update verification issues and improved error logs.
+Fixed a security issue. Updating soon is recommended.
