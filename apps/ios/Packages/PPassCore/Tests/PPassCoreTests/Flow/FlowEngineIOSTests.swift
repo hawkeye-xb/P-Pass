@@ -1142,4 +1142,80 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(try rig.state(1), .confirmed)
         XCTAssertTrue(rig.delivery.cancelled.get().isEmpty)
     }
+
+    /// #2554：同一轮连续处理多张纯哈希去重（秒回 0 字节进度）照片期间，
+    /// 首个 item 进入 fetching 后到整轮收口前，绝不得在项与项之间发出 `(fetching: nil, current: nil)` 闪回 `.preparing`；
+    /// 整轮收口进入 `.idle` 后才清空 `fetching` 与 `current`。
+    func testContinuousFastHashDedupItemsNeverEmitInterItemPreparingFrame() async throws {
+        let rig = try Rig()
+        for i in 1...8 {
+            rig.photo(i, generation: Int64(i))
+        }
+        // 纯哈希去重秒回：deliver 直接返回 .confirmed，不发字节进度（模拟桌面已有同哈希文件）
+        rig.delivery.script.update { scripts in
+            for _ in 1...8 {
+                scripts.append { req in
+                    .confirmed(CompletionReceipt(
+                        queueSequence: req.orderId,
+                        receiptId: "dedup-\(req.orderId)",
+                        pairingId: req.pairingId,
+                        contentHash: req.importHandle.contentHash,
+                        leaseToken: req.leaseToken
+                    ))
+                }
+            }
+        }
+
+        let observedViews = Locked<[EngineView]>([])
+        let engine = FlowEngine(
+            store: rig.store,
+            media: rig.source,
+            importer: rig.importer,
+            delivery: rig.delivery,
+            probe: rig.probe,
+            presence: rig.presence,
+            lease: rig.lease,
+            scheduler: rig.scheduler,
+            control: rig.control,
+            conditions: { rig.conditions.get() },
+            inScope: { rig.media.isInScope($0) },
+            pairingId: { rig.pairingId.get() },
+            logger: rig.logger,
+            clock: rig.clock.function,
+            monotonic: { 0 },
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in },
+            onView: { view in observedViews.update { $0.append(view) } },
+            picked: rig.picked,
+            isForeground: { true },
+            autoRuleEnabled: { rig.autoRule.get() }
+        )
+        await engine.start()
+        _ = await engine.trigger(.appForeground)
+        await eventually("all 8 hash-dedup items confirmed", timeout: 3) {
+            await engine.view.state == .idle && rig.delivery.requests.get().count == 8
+        }
+        await engine.awaitIdle()
+
+        let views = observedViews.get()
+        let firstItemIndex = try XCTUnwrap(
+            views.firstIndex(where: { $0.state == .running && ($0.fetching != nil || $0.current != nil) }),
+            "应至少观察到一次携带 fetching 或 current 的 running 帧"
+        )
+        let lastActiveIndex = try XCTUnwrap(
+            views.lastIndex(where: { $0.state == .running && ($0.fetching != nil || $0.current != nil) })
+        )
+        XCTAssertGreaterThan(lastActiveIndex, firstItemIndex, "多张连续处理应产生多帧活跃进度")
+
+        let interItemBlanks = views[firstItemIndex...lastActiveIndex].filter {
+            $0.state == .running && $0.fetching == nil && $0.current == nil
+        }
+        XCTAssertTrue(interItemBlanks.isEmpty,
+                      "项与项之间绝不得出现 (fetching: nil, current: nil) 闪回 .preparing，实际发现 \(interItemBlanks.count) 帧")
+
+        let finalView = await engine.view
+        XCTAssertEqual(finalView.state, .idle)
+        XCTAssertNil(finalView.fetching)
+        XCTAssertNil(finalView.current)
+    }
 }

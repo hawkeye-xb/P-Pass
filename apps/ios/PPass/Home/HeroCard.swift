@@ -80,7 +80,7 @@ struct HeroCard: View {
                             requestInFlight: app.continuedBackupRequestInFlight,
                             onContinue: { app.requestContinuedBackupFromHero() }
                         )
-                        .padding(.top, 10)
+                        .padding(.top, 8)
                     }
                 }
                 if let line = HomeProjection.pickedLine(app.pickedBatch) {
@@ -249,10 +249,17 @@ struct HeroCard: View {
         }
     }
 
-    private func statusText(_ s: BackupUiState) -> String? {
+    internal static func idleStatusText(
+        state s: BackupUiState,
+        pendingK: Int64,
+        autoRule: Bool,
+        wifiOnly: Bool,
+        allSafeAllowed: Bool
+    ) -> String? {
         if case .waiting(let r) = s { return L.s(HomeProjection.waitTextKey(r)) }
         if s == .preparing { return L.s("state_preparing") }
-        switch HomeProjection.statusLine(s, pendingK: app.triplet?.k ?? 0) {
+        let autoHint = autoRule ? L.s(wifiOnly ? "idle_auto_hint" : "idle_auto_hint_any_network") : nil
+        switch HomeProjection.statusLine(s, pendingK: pendingK) {
         case .noAlbums: return nil
         case .pending(let k): return L.p("state_pending", Int(k))
         case .paused: return L.s("state_paused")
@@ -260,11 +267,23 @@ struct HeroCard: View {
             if case .trouble(let summary) = s { return summary }
             return nil
         case .allSafe:
-            let allowed = HomeProjection.allSafeTextAllowed(app.access, app.triplet, connection: app.connection,
-                                                            missingSource: app.facts.missingSourceUnacknowledged)
-            return allowed ? L.s("state_safe") : nil
-        case .ready, .working, .waiting: return nil
+            return allSafeAllowed ? L.s("state_safe") : autoHint
+        case .ready:
+            return autoHint
+        case .working, .waiting: return nil
         }
+    }
+
+    private func statusText(_ s: BackupUiState) -> String? {
+        let allowed = HomeProjection.allSafeTextAllowed(app.access, app.triplet, connection: app.connection,
+                                                        missingSource: app.facts.missingSourceUnacknowledged)
+        return Self.idleStatusText(
+            state: s,
+            pendingK: app.triplet?.k ?? 0,
+            autoRule: app.autoRule,
+            wifiOnly: app.wifiOnly,
+            allSafeAllowed: allowed
+        )
     }
 
     internal static func heroIdleLineColor(hasWaitReason: Bool, line: StatusLine, allSafeAllowed: Bool) -> Color {
@@ -347,70 +366,61 @@ struct HeroContinuedBackupStripView: View {
         case .hidden:
             EmptyView()
         case .prompt:
-            HStack(alignment: .center, spacing: 10) {
-                Text(L.s("hero_continued_backup_prompt_hint"))
-                    .font(PPFont.footnote)
-                    .foregroundStyle(PPColor.ink60)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button(action: onContinue) {
-                    Text(L.s("hero_continued_backup_prompt_action"))
-                        .font(PPFont.sans(PPUI.TextSize.statusLine, .bold, relativeTo: .footnote))
-                        .foregroundStyle(PPColor.paper)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(PPColor.ink, in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(L.s("hero_continued_backup_prompt_hint"))
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink60)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    continueActionButton
                 }
-                .buttonStyle(.plain)
-                .disabled(requestInFlight)
-                .opacity(requestInFlight ? 0.5 : 1)
-                .accessibilityIdentifier("heroContinuedBackupAction")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L.s("hero_continued_backup_prompt_hint"))
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink60)
+                        .fixedSize(horizontal: false, vertical: true)
+                    continueActionButton
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(PPColor.paper, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
-                    .strokeBorder(PPColor.waiting.opacity(0.32), lineWidth: 1)
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .reportHeroFrame("hero_continued_strip")
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("heroContinuedBackupPrompt")
         case .granted:
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(PPFont.iconBadge)
-                    .foregroundStyle(PPColor.safe)
-                    .accessibilityHidden(true)
-                Text(L.s("hero_continued_backup_granted_hint"))
-                    .font(PPFont.footnote)
-                    .foregroundStyle(PPColor.safe)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(PPColor.safeBg, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
-                    .strokeBorder(PPColor.safe.opacity(0.24), lineWidth: 1)
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("heroContinuedBackupGranted")
+            Text(L.s("hero_continued_backup_granted_hint"))
+                .font(PPFont.footnote)
+                .foregroundStyle(PPColor.ink60)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .reportHeroFrame("hero_continued_strip")
+                .accessibilityIdentifier("heroContinuedBackupGranted")
         case .refused:
             Text(L.s("hero_continued_backup_refused_hint"))
                 .font(PPFont.footnote)
                 .foregroundStyle(PPColor.ink60)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(PPColor.paper, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
-                        .strokeBorder(PPColor.hairline, lineWidth: 1)
-                )
+                .reportHeroFrame("hero_continued_strip")
                 .accessibilityIdentifier("heroContinuedBackupRefused")
         }
+    }
+
+    private var continueActionButton: some View {
+        Button(action: onContinue) {
+            Text(L.s("hero_continued_backup_prompt_action"))
+                .font(PPFont.sans(13, .bold, relativeTo: .footnote))
+                .foregroundStyle(PPColor.ink)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(requestInFlight)
+        .opacity(requestInFlight ? 0.5 : 1)
+        .accessibilityIdentifier("heroContinuedBackupAction")
     }
 }
 

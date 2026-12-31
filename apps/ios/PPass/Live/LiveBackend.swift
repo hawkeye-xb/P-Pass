@@ -549,11 +549,14 @@ final class LiveBackend: @unchecked Sendable {
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
             onView: { view in
                 let seq = cycleTracker.nextViewSequence()
-                let cycleGen = engineBox.engine?.cycleSnapshot.generation ?? 0
-                let isExplicit = cycleGen > 0 && cycleTracker.isExplicit(cycleGeneration: cycleGen)
+                let snap = engineBox.engine?.cycleSnapshot ?? FlowEngine.CycleSnapshot()
+                let isExplicit = cycleTracker.isExplicit(for: snap)
                 let hasOpenPicked = pickedStore.hasOpen()
                 viewBox.set(view)
                 continuedBackup.updateProgress(view: view, picked: pickedStore.summary())
+                if view.state != .running {
+                    cycleTracker.resetBannerState()
+                }
                 Task { @MainActor in
                     idleTimer.updateEngine(
                         view: view,
@@ -1279,14 +1282,15 @@ final class LiveBackend: @unchecked Sendable {
                 )
             }
         )
-        let targetCycleGen = cycleGeneration ?? engine.cycleSnapshot.generation
+        let snap = engine.cycleSnapshot
+        let targetCycleGen = cycleGeneration ?? snap.generation
         if targetCycleGen > 0 {
             if accepted {
-                continuedCycleTracker.clearRefused(cycleGeneration: targetCycleGen)
+                continuedCycleTracker.clearRefused(for: snap, fallbackGeneration: targetCycleGen)
             } else if continuedBackup.supportsContinuedProcessing,
                       paired,
                       entitlementAccess.canWriteAndCleanup,
-                      engine.cycleSnapshot.isActive,
+                      snap.isActive,
                       await MainActor.run(body: { Self.isSystemForegroundActive() }) {
                 continuedCycleTracker.markRefused(cycleGeneration: targetCycleGen)
             }
@@ -1339,8 +1343,7 @@ final class LiveBackend: @unchecked Sendable {
         let seq = continuedCycleTracker.nextViewSequence()
         let view = latestViewBox.get()
         let hasOpenPicked = picked.hasOpen()
-        let cycleGen = engine.cycleSnapshot.generation
-        let isExplicit = cycleGen > 0 && continuedCycleTracker.isExplicit(cycleGeneration: cycleGen)
+        let isExplicit = continuedCycleTracker.isExplicit(for: engine.cycleSnapshot)
         await MainActor.run {
             self.idleTimerCoordinator.updateEngine(
                 view: view,
@@ -1376,36 +1379,48 @@ final class LiveBackend: @unchecked Sendable {
         let view = latestViewBox.get()
         let snap = engine.cycleSnapshot
         let cycleGen = snap.generation
+        let cycleKey = snap.activeCycleKey
         let pickedSummary = picked.summary()
         let hasOpenPicked = picked.hasOpen()
         let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
         let hasWork = IdleTimerInput.hasActiveTransferWork(view: view, hasOpenPicked: hasOpenPicked)
         let eta = continuedCycleTracker.updateRate(
-            cycleGeneration: cycleGen,
+            cycleGeneration: cycleKey,
             view: view,
             pickedOpen: pickedSummary?.open ?? 0,
             now: now
         )
-        let isExplicit = cycleGen > 0 && continuedCycleTracker.isExplicit(cycleGeneration: cycleGen)
+        let isExplicit = continuedCycleTracker.isExplicit(for: snap)
         let hasQuota = continuedBackup.hasAcceptedQuota(forCycleGeneration: cycleGen > 0 ? cycleGen : nil)
-        let refused = cycleGen > 0 && continuedCycleTracker.isRefused(cycleGeneration: cycleGen)
+        let refused = continuedCycleTracker.isRefused(for: snap)
         let remaining = max(0, view.pending) + max(0, pickedSummary?.open ?? 0)
         let currentFileBytes = max(0, view.current?.totalBytes ?? 0)
-        return ContinuedBackupBannerProjection.evaluate(
-            ContinuedBackupBannerInput(
-                isSupportedOS: continuedBackup.supportsContinuedProcessing,
-                isPaired: paired,
-                canWrite: entitlementAccess.canWriteAndCleanup,
-                engineState: view.state,
-                hasActiveTransferWork: hasWork,
-                initiatedByExplicitUserAction: isExplicit,
-                hasContinuedTaskQuota: hasQuota,
-                systemRefusedThisRound: refused,
-                remainingItems: remaining,
-                currentFileBytes: currentFileBytes,
-                estimatedRemainingSeconds: eta
-            )
+        let input = ContinuedBackupBannerInput(
+            isSupportedOS: continuedBackup.supportsContinuedProcessing,
+            isPaired: paired,
+            canWrite: entitlementAccess.canWriteAndCleanup,
+            engineState: view.state,
+            hasActiveTransferWork: hasWork,
+            initiatedByExplicitUserAction: isExplicit,
+            hasContinuedTaskQuota: hasQuota,
+            systemRefusedThisRound: refused,
+            remainingItems: remaining,
+            currentFileBytes: currentFileBytes,
+            estimatedRemainingSeconds: eta
         )
+        let state = continuedCycleTracker.evaluateBanner(input, cycleKey: cycleKey, now: now)
+        if state == .hidden,
+           view.state == .running,
+           hasWork,
+           !isExplicit,
+           let delay = continuedCycleTracker.remainingPromptDebounceSeconds(now: now) {
+            continuedCycleTracker.scheduleDebounceRefreshIfNeeded(cycleKey: cycleKey, delay: delay) { [weak self] in
+                await self?.refreshEngineState()
+            }
+        } else if state != .hidden || view.state != .running {
+            continuedCycleTracker.cancelDebounceRefresh()
+        }
+        return state
     }
 
     /// 仅当引擎本次实际接受并写入暂停态后才按用户主动暂停收口持续任务，防止引擎已先于命令切入 `.waiting(.executionBlocked)` 时误撤接力请求。
@@ -1504,8 +1519,7 @@ final class LiveBackend: @unchecked Sendable {
         let seq = continuedCycleTracker.nextViewSequence()
         let view = latestViewBox.get()
         let hasOpenPicked = picked.hasOpen()
-        let cycleGen = engine.cycleSnapshot.generation
-        let isExplicit = cycleGen > 0 && continuedCycleTracker.isExplicit(cycleGeneration: cycleGen)
+        let isExplicit = continuedCycleTracker.isExplicit(for: engine.cycleSnapshot)
         await MainActor.run {
             self.idleTimerCoordinator.updateEngine(
                 view: view,
@@ -1660,7 +1674,7 @@ final class EngineViewBox: @unchecked Sendable {
     func set(_ view: EngineView) { lock.lock(); stored = view; lock.unlock() }
 }
 
-/// 跟踪各传输轮次的显式触发标记、系统拒授记录、实测速率估算与防熄屏单调视图序号。
+/// 跟踪各传输轮次的显式触发标记、系统拒授记录、实测速率估算、轻条防抖锁稳与防熄屏单调视图序号。
 final class ContinuedBackupCycleTracker: @unchecked Sendable {
     private static let maxTrackedGenerations = 16
     private let lock = NSLock()
@@ -1669,6 +1683,9 @@ final class ContinuedBackupCycleTracker: @unchecked Sendable {
     private var refusedGenerations: Set<UInt64> = []
     private var refusedOrder: [UInt64] = []
     private var rateTracker = RoundTransferRateTracker()
+    private var bannerTracker = ContinuedBackupBannerTracker()
+    private var debounceTask: Task<Void, Never>?
+    private var debounceCycleKey: UInt64 = 0
     private var viewSequence: UInt64 = 0
 
     func nextViewSequence() -> UInt64 {
@@ -1699,6 +1716,18 @@ final class ContinuedBackupCycleTracker: @unchecked Sendable {
         return explicitGenerations.contains(cycleGeneration)
     }
 
+    /// 判断当前活跃轮次（含回前台等合并触发递增后的 `generation`）是否由显式用户动作发起。
+    func isExplicit(for snap: FlowEngine.CycleSnapshot) -> Bool {
+        guard snap.generation > 0 else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if explicitGenerations.contains(snap.generation) { return true }
+        if snap.isActive, snap.activeCycleGeneration > 0, snap.activeCycleGeneration <= snap.generation {
+            return explicitGenerations.contains { $0 >= snap.activeCycleGeneration && $0 <= snap.generation }
+        }
+        return false
+    }
+
     func markRefused(cycleGeneration: UInt64) {
         guard cycleGeneration > 0 else { return }
         lock.lock()
@@ -1720,6 +1749,22 @@ final class ContinuedBackupCycleTracker: @unchecked Sendable {
         lock.unlock()
     }
 
+    func clearRefused(for snap: FlowEngine.CycleSnapshot, fallbackGeneration: UInt64) {
+        lock.lock()
+        if fallbackGeneration > 0 {
+            refusedGenerations.remove(fallbackGeneration)
+            refusedOrder.removeAll { $0 == fallbackGeneration }
+        }
+        if snap.isActive, snap.activeCycleGeneration > 0, snap.activeCycleGeneration <= snap.generation {
+            refusedGenerations = refusedGenerations.filter { !($0 >= snap.activeCycleGeneration && $0 <= snap.generation) }
+            refusedOrder.removeAll { $0 >= snap.activeCycleGeneration && $0 <= snap.generation }
+        } else if snap.generation > 0 {
+            refusedGenerations.remove(snap.generation)
+            refusedOrder.removeAll { $0 == snap.generation }
+        }
+        lock.unlock()
+    }
+
     func isRefused(cycleGeneration: UInt64) -> Bool {
         guard cycleGeneration > 0 else { return false }
         lock.lock()
@@ -1727,10 +1772,81 @@ final class ContinuedBackupCycleTracker: @unchecked Sendable {
         return refusedGenerations.contains(cycleGeneration)
     }
 
+    func isRefused(for snap: FlowEngine.CycleSnapshot) -> Bool {
+        guard snap.generation > 0 else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if refusedGenerations.contains(snap.generation) { return true }
+        if snap.isActive, snap.activeCycleGeneration > 0, snap.activeCycleGeneration <= snap.generation {
+            return refusedGenerations.contains { $0 >= snap.activeCycleGeneration && $0 <= snap.generation }
+        }
+        return false
+    }
+
     func updateRate(cycleGeneration: UInt64, view: EngineView, pickedOpen: Int, now: Date) -> TimeInterval? {
         lock.lock()
         defer { lock.unlock() }
         return rateTracker.update(cycleGeneration: cycleGeneration, view: view, pickedOpen: pickedOpen, now: now)
+    }
+
+    func evaluateBanner(_ input: ContinuedBackupBannerInput, cycleKey: UInt64, now: Date) -> ContinuedBackupBannerState {
+        lock.lock()
+        defer { lock.unlock() }
+        return bannerTracker.evaluate(input, cycleGeneration: cycleKey, now: now)
+    }
+
+    func remainingPromptDebounceSeconds(now: Date) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return bannerTracker.remainingPromptDebounceSeconds(now: now)
+    }
+
+    func scheduleDebounceRefreshIfNeeded(cycleKey: UInt64, delay: TimeInterval, onFire: @escaping @Sendable () async -> Void) {
+        guard cycleKey > 0, delay > 0 else { return }
+        lock.lock()
+        if debounceTask != nil, debounceCycleKey == cycleKey {
+            lock.unlock()
+            return
+        }
+        let previous = debounceTask
+        debounceCycleKey = cycleKey
+        let nanos = UInt64(max(0.05, delay + 0.05) * 1_000_000_000)
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.clearDebounceTaskIfCurrent(cycleKey: cycleKey)
+            await onFire()
+        }
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelDebounceRefresh() {
+        lock.lock()
+        let task = debounceTask
+        debounceTask = nil
+        debounceCycleKey = 0
+        lock.unlock()
+        task?.cancel()
+    }
+
+    private func clearDebounceTaskIfCurrent(cycleKey: UInt64) {
+        lock.lock()
+        if debounceCycleKey == cycleKey {
+            debounceTask = nil
+            debounceCycleKey = 0
+        }
+        lock.unlock()
+    }
+
+    func resetBannerState() {
+        lock.lock()
+        bannerTracker.reset()
+        let task = debounceTask
+        debounceTask = nil
+        debounceCycleKey = 0
+        lock.unlock()
+        task?.cancel()
     }
 
     func resetForDisconnect() {
@@ -1740,7 +1856,12 @@ final class ContinuedBackupCycleTracker: @unchecked Sendable {
         refusedGenerations.removeAll()
         refusedOrder.removeAll()
         rateTracker.reset()
+        bannerTracker.reset()
+        let task = debounceTask
+        debounceTask = nil
+        debounceCycleKey = 0
         lock.unlock()
+        task?.cancel()
     }
 }
 

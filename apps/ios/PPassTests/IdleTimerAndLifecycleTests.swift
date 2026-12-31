@@ -508,6 +508,95 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertTrue(extractSwiftUITexts(in: hiddenStrip.body).isEmpty)
     }
 
+    /// #2554：底栏去框瘦身几何回归：
+    /// 1) 1.0× 下 `.prompt` 与 `.granted` 单行高度一致（点击切换高度不跳变），且远低于旧版嵌套描边卡片高度；
+    /// 2) 1.5× 动态字号下自然撑高不裁切；
+    /// 3) `ContinuedBackupCycleTracker` 在活跃轮次合并 `.appForeground` 递增 `generation` 后仍保持 `isExplicit` / `isRefused` 绑定。
+    func testBorderlessContinuedStripHeightStabilityAndCycleTrackerCoalescing() throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        L.apply(.zh)
+
+        func measureStripHeight(banner: ContinuedBackupBannerState, sizeCategory: ContentSizeCategory) throws -> CGFloat {
+            var measured: [String: CGRect] = [:]
+            let token = NotificationCenter.default.addObserver(
+                forName: Notification.Name("PPassHeroLayoutMeasured"),
+                object: nil,
+                queue: .main
+            ) { note in
+                if let raw = note.userInfo?["frames"] as? [String: NSValue] {
+                    for (k, v) in raw { measured[k] = v.cgRectValue }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            let fake = FakeBackend.make(.allSafe)
+            let facts = FlowFacts(
+                view: EngineSnapshot(
+                    state: .running,
+                    pending: 60,
+                    doneThisRound: 1,
+                    currentFileName: "VID_0001.MOV",
+                    currentOrderId: 1,
+                    currentBytesSent: 10_000_000,
+                    currentTotalBytes: 80_000_000
+                ),
+                confirmed: 10,
+                inScopeTotal: 70
+            )
+            let engine = StubBannerEngine(facts: facts, bannerState: banner)
+            let app = AppModel(backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine))
+            let host = UIHostingController(
+                rootView: List { HeroCard().environmentObject(app) }
+                    .ppList()
+                    .ppCardSpacing()
+                    .environment(\.sizeCategory, sizeCategory)
+            )
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            layoutAllCollectionViews(in: host.view)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+            let stripFrame = try XCTUnwrap(measured["hero_continued_strip"], "缺 hero_continued_strip 测量框（state=\(banner)）")
+            return stripFrame.height
+        }
+
+        let promptH = try measureStripHeight(banner: .prompt, sizeCategory: .large)
+        let grantedH = try measureStripHeight(banner: .granted, sizeCategory: .large)
+        let refusedH = try measureStripHeight(banner: .refused, sizeCategory: .large)
+        XCTAssertLessThan(promptH, 26.0, "去框后单行提示高度应瘦身至 < 26pt（实际=\(promptH)）")
+        XCTAssertEqual(promptH, grantedH, accuracy: 2.0, "点击「后台继续」切到 .granted 时高度不得跳变（prompt=\(promptH), granted=\(grantedH)）")
+        XCTAssertEqual(grantedH, refusedH, accuracy: 2.0, ".granted 与 .refused 应保持一致的单行高度（granted=\(grantedH), refused=\(refusedH)）")
+
+        let prompt15x = try measureStripHeight(banner: .prompt, sizeCategory: .accessibilityMedium)
+        XCTAssertGreaterThan(prompt15x, promptH + 6.0, "1.5× 动态字号下应自然换行撑高防重叠/裁切（1.0x=\(promptH), 1.5x=\(prompt15x)）")
+
+        // ContinuedBackupCycleTracker 活跃轮次合并触发保活验证
+        let tracker = ContinuedBackupCycleTracker()
+        tracker.markExplicit(cycleGeneration: 5)
+        let activeSnap = FlowEngine.CycleSnapshot(generation: 5, settledGeneration: 4, isActive: true, activeCycleGeneration: 5)
+        let coalescedSnap = FlowEngine.CycleSnapshot(generation: 6, settledGeneration: 4, isActive: true, activeCycleGeneration: 5)
+        let nextCycleSnap = FlowEngine.CycleSnapshot(generation: 7, settledGeneration: 6, isActive: true, activeCycleGeneration: 7)
+        XCTAssertTrue(tracker.isExplicit(for: activeSnap))
+        XCTAssertTrue(tracker.isExplicit(for: coalescedSnap), "同活跃轮次合并 .appForeground 递增 generation 后必须维持 isExplicit")
+        XCTAssertFalse(tracker.isExplicit(for: nextCycleSnap), "进入新活跃轮次后不得误继承旧轮次显式标记")
+
+        tracker.markRefused(cycleGeneration: 5)
+        XCTAssertTrue(tracker.isRefused(for: coalescedSnap))
+        XCTAssertFalse(tracker.isRefused(for: nextCycleSnap))
+        tracker.clearRefused(for: coalescedSnap, fallbackGeneration: 6)
+        XCTAssertFalse(tracker.isRefused(for: coalescedSnap))
+    }
+
     func testAllNewContinuedBackupStringsExistAcrossAllFourLanguagesWithNoLeaks() throws {
         let keys = [
             "continued_backup_preparing_subtitle",

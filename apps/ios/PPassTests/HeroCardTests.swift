@@ -390,4 +390,60 @@ final class HeroCardTests: XCTestCase {
         XCTAssertLessThanOrEqual(line2_15x.maxY, bar_15x.minY + 0.5, "1.5× 下第二行文字与进度条不能重叠")
         XCTAssertGreaterThanOrEqual(bar_15x.height, 5.5, "1.5× 下进度条高度必须保持 >= 6pt")
     }
+
+    /// #2554：自动备份开启时，`.ready` 与 `!allSafeAllowed` 的 `.allSafe` 不再留 50pt 空白洞，
+    /// 改为展示既有 4 语 `idle_auto_hint`（`wifiOnly == false` 为 `idle_auto_hint_any_network`）且文字色为 `PPColor.ink60`；
+    /// 自动备份关闭时保持 `nil`。
+    func testIdleAutoHintFillsEmptyHeroProgressRowWhenAutoRuleEnabled() throws {
+        L.apply(.zh)
+        defer { L.reset() }
+
+        XCTAssertEqual(
+            HeroCard.idleStatusText(state: .idle, pendingK: 0, autoRule: true, wifiOnly: true, allSafeAllowed: false),
+            L.s("idle_auto_hint")
+        )
+        XCTAssertEqual(
+            HeroCard.idleStatusText(state: .idle, pendingK: 0, autoRule: true, wifiOnly: false, allSafeAllowed: false),
+            L.s("idle_auto_hint_any_network")
+        )
+        XCTAssertEqual(
+            HeroCard.idleStatusText(state: .allSafe(ingested: 10), pendingK: 0, autoRule: true, wifiOnly: true, allSafeAllowed: false),
+            L.s("idle_auto_hint")
+        )
+        XCTAssertEqual(
+            HeroCard.idleStatusText(state: .allSafe(ingested: 10), pendingK: 0, autoRule: true, wifiOnly: true, allSafeAllowed: true),
+            L.s("state_safe")
+        )
+        XCTAssertNil(
+            HeroCard.idleStatusText(state: .idle, pendingK: 0, autoRule: false, wifiOnly: true, allSafeAllowed: false)
+        )
+        XCTAssertNil(
+            HeroCard.idleStatusText(state: .allSafe(ingested: 10), pendingK: 0, autoRule: false, wifiOnly: true, allSafeAllowed: false)
+        )
+        XCTAssertEqual(
+            HeroCard.heroIdleLineColor(hasWaitReason: false, line: .ready, allSafeAllowed: false),
+            PPColor.ink60
+        )
+        XCTAssertEqual(
+            HeroCard.heroIdleLineColor(hasWaitReason: false, line: .allSafe, allSafeAllowed: false),
+            PPColor.ink60
+        )
+
+        // 真实视图挂载：fromTodayEmpty（0/0）且 autoRule == true 时，progressRow 内必须渲染 hero_progress_idle_line 且高度保持锁高 50pt
+        let fake = FakeBackend.make(.allSafe)
+        let zeroFacts = FlowFacts(
+            view: EngineSnapshot(state: .idle, pending: 0),
+            confirmed: 0,
+            inScopeTotal: 0
+        )
+        let engine = StubHeroEngine(facts: zeroFacts)
+        let app = AppModel(backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine))
+        let layout = try measureHeroLayout(app: app, sizeCategory: .large)
+        let row = try XCTUnwrap(layout.frames["hero_progress_row"], "缺 hero_progress_row")
+        let idleLine = try XCTUnwrap(layout.frames["hero_progress_idle_line"], "autoRule=true 空闲态必须渲染 idle_auto_hint，不得留 50pt 空白洞")
+        XCTAssertGreaterThanOrEqual(row.height, 49.5)
+        XCTAssertLessThanOrEqual(row.height, 52.5)
+        XCTAssertGreaterThan(idleLine.height, 10)
+        assertFrameContained("idle_auto_hint", idleLine, in: row)
+    }
 }
