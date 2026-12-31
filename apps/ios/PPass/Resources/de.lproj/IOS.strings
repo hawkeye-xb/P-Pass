@@ -59,9 +59,9 @@
 "picked_incomplete_failed_title" = "Einige ausgewählte Dateien nicht gesendet";
 "picked_incomplete_interrupted_title" = "Letzte manuelle Übertragung unterbrochen";
 "picked_incomplete_name_separator" = ", ";
-"picked_incomplete_failed_body_count" = "%1$ld konnten nicht an deinen Computer gesendet werden. Bitte wähle sie erneut aus.";
-"picked_incomplete_failed_body_names" = "%1$ld konnten nicht an deinen Computer gesendet werden (%2$@). Bitte wähle sie erneut aus.";
-"picked_incomplete_failed_body_names_more" = "%1$ld konnten nicht an deinen Computer gesendet werden (%2$@ und %3$ld weitere). Bitte wähle sie erneut aus.";
+"picked_incomplete_failed_body_count" = "Nicht an deinen Computer gesendet: %1$ld. Bitte erneut auswählen.";
+"picked_incomplete_failed_body_names" = "Nicht an deinen Computer gesendet: %1$ld (%2$@). Bitte erneut auswählen.";
+"picked_incomplete_failed_body_names_more" = "Nicht an deinen Computer gesendet: %1$ld (%2$@ und %3$ld weitere). Bitte erneut auswählen.";
 "picked_incomplete_interrupted_body_count" = "Von den %1$ld zuletzt ausgewählten Objekten wurden %2$ld nicht gesendet. Bitte wähle sie erneut aus.";
 "picked_incomplete_interrupted_body_names" = "Von den %1$ld zuletzt ausgewählten Objekten wurden %2$ld nicht gesendet (%3$@). Bitte wähle sie erneut aus.";
 "picked_incomplete_interrupted_body_names_more" = "Von den %1$ld zuletzt ausgewählten Objekten wurden %2$ld nicht gesendet (%3$@ und %4$ld weitere). Bitte wähle sie erneut aus.";

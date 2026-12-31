@@ -137,6 +137,7 @@ final class AppModel: ObservableObject {
     private var cleanupReviewScheduled = false
     private var cleanupProjectionGeneration: UInt64 = 0
     private var pendingCommandTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingPickedNoticeTask: Task<Void, Never>?
 
     var hasPendingCleanupReviewTask: Bool { cleanupReviewScheduled }
 
@@ -271,17 +272,34 @@ final class AppModel: ObservableObject {
         notice = UserNotice(title: title, message: body, kind: .pickedIncomplete)
     }
 
-    func dismissNotice() {
-        let wasPicked = (notice?.kind == .pickedIncomplete)
+    func dismissNotice(id expectedID: UUID? = nil) {
+        guard let current = notice else { return }
+        if let expectedID, current.id != expectedID { return }
+        let wasPicked = (current.kind == .pickedIncomplete)
         notice = nil
         if wasPicked {
             dismissPickedNotice()
         } else {
-            presentPickedIncompleteNoticeIfNeeded()
+            schedulePendingPickedNoticePresentation()
         }
     }
 
+    private func schedulePendingPickedNoticePresentation() {
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            self.pendingPickedNoticeTask = nil
+            self.presentPickedIncompleteNoticeIfNeeded()
+        }
+    }
+
+    func waitForPendingPickedNoticePresentation() async {
+        await pendingPickedNoticeTask?.value
+    }
+
     func dismissPickedNotice() {
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = nil
         backend.engine.dismissPickedNotice()
         if notice?.kind == .pickedIncomplete {
             notice = nil
@@ -1203,6 +1221,8 @@ extension AppModel {
         cleanupReviewTask?.cancel()
         cleanupReviewTask = nil
         cleanupReviewScheduled = false
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = nil
         await backend.pairing.disconnect()
         refresh()
         cleanupProjectionGeneration &+= 1
@@ -1228,6 +1248,8 @@ extension AppModel {
         cleanupReviewTask?.cancel()
         cleanupReviewTask = nil
         cleanupReviewScheduled = false
+        pendingPickedNoticeTask?.cancel()
+        pendingPickedNoticeTask = nil
         Task {
             await backend.pairing.clearLocal()
             refresh()

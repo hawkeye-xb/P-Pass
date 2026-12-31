@@ -58,9 +58,16 @@ struct RootView: View {
         .ppToast($app.buyoutToast)
         .alert(
             app.notice?.title ?? L.s("notice_title"),
-            isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.dismissNotice() } })
+            isPresented: Binding(
+                get: { app.notice != nil },
+                set: { presented in
+                    if !presented {
+                        app.dismissNotice(id: app.notice?.id)
+                    }
+                }
+            )
         ) {
-            Button(L.s("ok_got_it")) { app.dismissNotice() }
+            Button(L.s("ok_got_it")) {}
         } message: { Text(app.notice?.message ?? "") }
         .environment(\.locale, app.effectiveLocale)
         .id(app.language)

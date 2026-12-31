@@ -135,16 +135,16 @@ public struct PickedBatchSummary: Codable, Equatable, Sendable {
             .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
-        if UUID(uuidString: cleaned) != nil {
+        let ns = cleaned as NSString
+        let stem = ns.deletingPathExtension
+        if UUID(uuidString: cleaned) != nil || UUID(uuidString: stem) != nil {
             return nil
         }
         guard cleaned.count > maxSampleFileNameLength else { return cleaned }
-        let ns = cleaned as NSString
         let ext = ns.pathExtension
         if !ext.isEmpty, ext.count <= 8, cleaned.count > ext.count + 2 {
             let suffix = "." + ext
             let stemBudget = max(1, maxSampleFileNameLength - suffix.count - 1)
-            let stem = ns.deletingPathExtension
             return String(stem.prefix(stemBudget)) + "…" + suffix
         }
         return String(cleaned.prefix(max(1, maxSampleFileNameLength - 1))) + "…"

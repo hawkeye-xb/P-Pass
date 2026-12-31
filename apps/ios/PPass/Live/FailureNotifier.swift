@@ -120,11 +120,21 @@ final class ForegroundNotificationPresenter: NSObject, UNUserNotificationCenterD
         }
     }
 
+    /// 仅在默认点击动作（打开 App）时消费通知点击，避免未来新增自定义 action 误标已读。
+    func handleNotificationResponse(identifier: String, actionIdentifier: String, userInfo: [AnyHashable: Any] = [:]) {
+        guard actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        handleNotificationTap(identifier: identifier, userInfo: userInfo)
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let request = response.notification.request
-        AppLog.log("notify: \(request.identifier) tapped")
-        handleNotificationTap(identifier: request.identifier, userInfo: request.content.userInfo)
+        AppLog.log("notify: \(request.identifier) action=\(response.actionIdentifier)")
+        handleNotificationResponse(
+            identifier: request.identifier,
+            actionIdentifier: response.actionIdentifier,
+            userInfo: request.content.userInfo
+        )
         completionHandler()
     }
 }
@@ -258,6 +268,8 @@ enum FailureNotifier {
         guard await !isForegroundActive(), notifyEnabled() else {
             return false
         }
+        // 先按代次原子落盘 notifiedBySystem 再投递，防止回前台竞态触发重复弹窗或二次投递；
+        // 若系统 add 异步报错仅记日志不回滚，以保「绝不双发」不变量（与 DefinitiveEventMonitor 口径一致）。
         guard markNotified(generation) else {
             return false
         }

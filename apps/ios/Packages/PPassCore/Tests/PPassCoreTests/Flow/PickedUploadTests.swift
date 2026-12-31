@@ -597,6 +597,8 @@ final class PickedUploadTests: XCTestCase {
         )
         XCTAssertNil(PickedBatchSummary.sanitizeFileName("A1B2C3D4-E5F6-7890-ABCD-EF1234567890/L0/001"))
         XCTAssertNil(PickedBatchSummary.sanitizeFileName("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"))
+        XCTAssertNil(PickedBatchSummary.sanitizeFileName("A1B2C3D4-E5F6-7890-ABCD-EF1234567890.JPG"))
+        XCTAssertNil(PickedBatchSummary.sanitizeFileName("/tmp/A1B2C3D4-E5F6-7890-ABCD-EF1234567890.heic"))
         XCTAssertNil(PickedBatchSummary.sanitizeFileName("   \n\t  "))
         XCTAssertNil(PickedBatchSummary.sanitizeFileName(".."))
 

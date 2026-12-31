@@ -1,4 +1,5 @@
 import PPassCore
+import UserNotifications
 import XCTest
 @testable import PPass
 
@@ -298,7 +299,7 @@ final class PickedLineTests: XCTestCase {
         XCTAssertNil(relaunchedApp.notice, "重启后不再重复弹窗")
     }
 
-    func test_force_killed_interrupted_batch_shows_one_time_alert_without_overwriting_urgent_notice() throws {
+    func test_force_killed_interrupted_batch_shows_one_time_alert_without_overwriting_urgent_notice() async throws {
         L.apply(.en)
         defer { L.reset() }
 
@@ -323,16 +324,69 @@ final class PickedLineTests: XCTestCase {
         app.sceneBecameActive()
         XCTAssertEqual(app.notice, urgent, "不得覆盖已有紧急弹窗")
 
+        // 模拟同一关闭事务内连续两次 dismiss（如 button action + Binding.set(false)）：
+        // 绝不得同步换上手选弹窗后被第 2 次 dismiss 静默永久吞掉
+        app.dismissNotice(id: urgent.id)
+        XCTAssertNil(app.notice, "同一关闭事务内先清空旧弹窗，留待下一主线程 turn 呈现手选弹窗")
         app.dismissNotice()
+        XCTAssertEqual(relaunched.summary()?.noticeDismissed, false, "重复关闭紧急弹窗绝不得误清手选提醒")
+
+        // 下一主线程 turn 正确呈现手选中断弹窗
+        await app.waitForPendingPickedNoticePresentation()
         let pickedAlert = try XCTUnwrap(app.notice)
         XCTAssertEqual(pickedAlert.kind, .pickedIncomplete)
         XCTAssertEqual(pickedAlert.title, L.s("picked_incomplete_interrupted_title"))
         XCTAssertTrue(pickedAlert.message.contains("cut1.mov"))
         XCTAssertTrue(pickedAlert.message.contains("cut2.jpg"))
 
-        app.dismissNotice()
+        // 迟到的旧弹窗 ID dismiss 绝不得误关新的手选弹窗
+        app.dismissNotice(id: urgent.id)
+        XCTAssertEqual(app.notice, pickedAlert)
+        XCTAssertEqual(relaunched.summary()?.noticeDismissed, false)
+
+        // 单次确认新的手选弹窗后永久清除
+        app.dismissNotice(id: pickedAlert.id)
         XCTAssertNil(app.notice)
         XCTAssertEqual(relaunched.summary()?.noticeDismissed, true)
+    }
+
+    func test_notification_response_ignores_non_default_actions() throws {
+        defer { ForegroundNotificationPresenter.shared.resetForTesting() }
+
+        let dir = try makeTempDir()
+        let queue = PickedQueue(directory: dir)
+        let center = StubNotificationCenter(auth: .authorized)
+        queue.addBatch([(fileName: "a.jpg", mimeType: "image/jpeg", payload: DummyPayload())])
+        queue.mark(try XCTUnwrap(queue.nextOpen()).id, .failed)
+        XCTAssertTrue(queue.markNotifiedBySystem())
+
+        let (app, engine) = makeApp(queue: queue, center: center, foregroundActive: true)
+        ForegroundNotificationPresenter.shared.resetForTesting()
+        ForegroundNotificationPresenter.shared.setOnTap { [weak app] identifier, userInfo in
+            app?.handleNotificationTap(identifier: identifier, userInfo: userInfo)
+        }
+
+        let userInfo = [FailureNotifier.pickedIncompleteKindKey: FailureNotifier.pickedIncompleteKindValue]
+        ForegroundNotificationPresenter.shared.handleNotificationResponse(
+            identifier: FailureNotifier.pickedIncompleteIdentifier,
+            actionIdentifier: UNNotificationDismissActionIdentifier,
+            userInfo: userInfo
+        )
+        ForegroundNotificationPresenter.shared.handleNotificationResponse(
+            identifier: FailureNotifier.pickedIncompleteIdentifier,
+            actionIdentifier: "com.ppass.customAction",
+            userInfo: userInfo
+        )
+        XCTAssertEqual(engine.dismissCallCount, 0, "非默认点击动作不得误标已读")
+        XCTAssertEqual(queue.summary()?.noticeDismissed, false)
+
+        ForegroundNotificationPresenter.shared.handleNotificationResponse(
+            identifier: FailureNotifier.pickedIncompleteIdentifier,
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: userInfo
+        )
+        XCTAssertEqual(engine.dismissCallCount, 1)
+        XCTAssertEqual(queue.summary()?.noticeDismissed, true)
     }
 
     func test_picked_incomplete_copy_covers_all_four_languages_and_fallback() {
