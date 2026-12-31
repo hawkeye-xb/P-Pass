@@ -641,4 +641,255 @@ final class AppBundleTests: XCTestCase {
         XCTAssertEqual(recorded.items[2].totalItems, 2)
         XCTAssertEqual(recorded.items[2].scope, .pickedOnly)
     }
+
+    /// #2552：`LiveLifecycle` 注册 `UIApplication.willTerminateNotification` 后，收到通知必须在主线程同步驱动
+    /// `ContinuedBackupController.handleAppWillTerminate()` 与 `FinishingTaskCoordinator.end(expired: false)`，
+    /// 且在 `deinit` 自动移除观察者，不残留悬垂订阅、不写 `paused = true`。
+    @MainActor
+    func testLiveLifecycleWillTerminateNotificationSynchronouslyCompletesContinuedAndFinishingTasks() async throws {
+        final class FakeAppContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+            let identifier: String
+            let progress = Progress(totalUnitCount: 0)
+            private let lock = NSLock()
+            private var titlesList: [(String, String)] = []
+            private var completionsList: [Bool] = []
+            private var expirationHandler: (@Sendable () -> Void)?
+
+            init(identifier: String) { self.identifier = identifier }
+            var titles: [(String, String)] { lock.withLock { titlesList } }
+            var completions: [Bool] { lock.withLock { completionsList } }
+
+            func updateTitle(_ title: String, subtitle: String) {
+                lock.withLock { titlesList.append((title, subtitle)) }
+            }
+            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {
+                lock.withLock { expirationHandler = handler }
+            }
+            func setTaskCompleted(success: Bool) {
+                lock.withLock { completionsList.append(success) }
+            }
+        }
+
+        struct SingleItemMedia: MediaSource {
+            let snapshot: MediaSnapshot
+            let details: MediaDetails
+            var preciseDiscovery: Bool { true }
+            func libraryIdentity() async throws -> String? { "lib-2552" }
+            func currentPosition() async throws -> DiscoveryPosition { DiscoveryPosition(raw: Data("1".utf8)) }
+            func changes(after position: DiscoveryPosition, limit: Int) async throws -> [MediaSnapshot] {
+                position.raw == Data("1".utf8) ? [] : [snapshot]
+            }
+            func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
+                after == nil ? [snapshot] : []
+            }
+            func lookup(_ mediaId: String) async throws -> MediaDetails? {
+                mediaId == snapshot.mediaId ? details : nil
+            }
+            func existingIds(_ mediaIds: [String]) async throws -> Set<String>? {
+                mediaIds.contains(snapshot.mediaId) ? [snapshot.mediaId] : []
+            }
+        }
+
+        struct StubImporter: MediaImporter {
+            func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+                .imported(handle: ImportHandle(contentHash: String(repeating: "a", count: 64)), sizeBytes: details.sizeBytes)
+            }
+            func release(_ handle: ImportHandle) {}
+        }
+
+        final class BlockingDelivery: ItemDelivery, @unchecked Sendable {
+            private let startedCont: AsyncStream<Void>.Continuation
+            let startedStream: AsyncStream<Void>
+            private let releaseCont: AsyncStream<Void>.Continuation
+            private let releaseStream: AsyncStream<Void>
+
+            init() {
+                (startedStream, startedCont) = AsyncStream.makeStream(of: Void.self)
+                (releaseStream, releaseCont) = AsyncStream.makeStream(of: Void.self)
+            }
+
+            func release() {
+                releaseCont.yield()
+                releaseCont.finish()
+            }
+
+            func session<T>(_ body: () async throws -> T) async throws -> T { try await body() }
+            func deliver(_ r: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
+                startedCont.yield()
+                startedCont.finish()
+                for await _ in releaseStream { break }
+                return .pathFailure("test_release")
+            }
+            func discardPartial(orderId: Int64, pairingId: String) async {}
+        }
+
+        struct ReachableProbe: DesktopProbe {
+            func probe() async -> ProbeResult {
+                .reachable(advertisedPairingId: "pair-2552", health: nil, capabilities: [])
+            }
+        }
+
+        struct MissingAllPresence: RemotePresence {
+            func missing(_ hashes: [String]) async throws -> Set<String> { Set(hashes) }
+        }
+
+        final class NoopWakeScheduler: WakeScheduler, @unchecked Sendable {
+            func setBacklog(_ hasBacklog: Bool) {}
+            func scheduleWhenConditionsMet(_ reason: WaitReason) {}
+            func scheduleUnreachableProbes() {}
+            func cancelUnreachableProbes() {}
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-2552-lifecycle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let snapshot = MediaSnapshot(
+            mediaId: "m-2552-1",
+            sourceVersion: "v1",
+            bucketId: "B1",
+            position: DiscoveryPosition(raw: Data("1".utf8))
+        )
+        let details = MediaDetails(
+            snapshot: snapshot,
+            fileName: "clip.mov",
+            mimeType: "video/quicktime",
+            sizeBytes: 1_000,
+            captureAtMs: 1_800_000_000_000
+        )
+
+        let window = ExecutionWindow()
+        let control = FlowControlStore(directory: tmpDir)
+        let store = try SQLiteOrderStore(directory: tmpDir)
+        _ = try store.insert(NewOrder(
+            mediaId: snapshot.mediaId,
+            sourceVersion: snapshot.sourceVersion,
+            bucketId: snapshot.bucketId,
+            contentHash: nil,
+            state: .pending,
+            pairingId: "pair-2552"
+        ))
+        let delivery = BlockingDelivery()
+        let engine = FlowEngine(
+            store: store,
+            media: SingleItemMedia(snapshot: snapshot, details: details),
+            importer: StubImporter(),
+            delivery: delivery,
+            probe: ReachableProbe(),
+            presence: MissingAllPresence(),
+            lease: window,
+            scheduler: NoopWakeScheduler(),
+            control: control,
+            conditions: { Conditions(paired: true, autoBackupEnabled: true, wifiOnly: false, onUnmetered: true, batteryLow: false) },
+            inScope: { _ in true },
+            pairingId: { "pair-2552" },
+            logger: NoopLogger(),
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in }
+        )
+
+        let ledger = ContinuedTaskProcessLedger()
+        let submittedLock = NSLock()
+        var submittedId: String?
+        var submittedLaunch: (@Sendable (any ContinuedProcessingTaskHandle) -> Void)?
+
+        let controller = ContinuedBackupController(
+            logger: NoopLogger(),
+            isSupported: { true },
+            submitContinued: { id, _, _, onLaunch in
+                submittedLock.withLock {
+                    submittedId = id
+                    submittedLaunch = onLaunch
+                }
+                return true
+            },
+            onRecordSubmitted: { ledger.record($0) },
+            onReleaseSubmitted: { ledger.remove($0) },
+            titleThrottleInterval: 60.0
+        )
+        controller.setTarget(engine: engine, window: window)
+
+        var nextTaskIds: [UIBackgroundTaskIdentifier] = [
+            UIBackgroundTaskIdentifier(rawValue: 77),
+            UIBackgroundTaskIdentifier(rawValue: 88),
+        ]
+        var endedTaskIds: [UIBackgroundTaskIdentifier] = []
+        var expireCallbacks = 0
+        let finishing = FinishingTaskCoordinator(
+            beginBackgroundTask: { _, _ in nextTaskIds.removeFirst() },
+            endBackgroundTask: { endedTaskIds.append($0) },
+            setFinishingTime: { window.setFinishingTime($0) },
+            hasContinuedTask: { window.hasContinuedTask },
+            onExpireFinishingTime: { expireCallbacks += 1 }
+        )
+
+        // 1. 前台启动一轮真实在飞传输，确保 engine 处于活跃传输中（monitor 不会提前按 idle 完成）。
+        await engine.start()
+        window.setAppActive(true)
+        await engine.trigger(.userContinue)
+        for await _ in delivery.startedStream { break }
+
+        // 2. 提交持续任务，随后退后台并同时打开短宽限期与持续任务会话（模拟活跃传输下两者并存）。
+        let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 2, processingPicked: false, hasOpenPicked: false)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundUserAction,
+            context: ctx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0)
+        ))
+        let reqId = try XCTUnwrap(submittedLock.withLock { submittedId })
+        let launch = try XCTUnwrap(submittedLock.withLock { submittedLaunch })
+
+        window.setAppActive(false)
+        XCTAssertNotNil(finishing.beginIfNeeded(name: "ppass.finish"))
+        XCTAssertTrue(finishing.isActive)
+
+        let handle = FakeAppContinuedHandle(identifier: reqId)
+        launch(handle)
+        controller.updateProgress(
+            view: EngineView(
+                state: .running,
+                pending: 2,
+                doneThisRound: 0,
+                current: CurrentItem(orderId: 1, fileName: "clip.mov", bytesSent: 500, totalBytes: 1_000)
+            ),
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        XCTAssertTrue(window.hasContinuedTask)
+        XCTAssertTrue(ledger.contains(reqId))
+
+        let nc = NotificationCenter()
+        var lifecycle: LiveLifecycle? = LiveLifecycle(
+            finishingCoordinator: finishing,
+            onAppWillTerminateContinued: { controller.handleAppWillTerminate() },
+            notificationCenter: nc
+        )
+        _ = lifecycle
+
+        // 3. 发出 UIApplication.willTerminateNotification，绝不 await 或让出 RunLoop，直接同步断言！
+        nc.post(name: UIApplication.willTerminateNotification, object: nil)
+
+        XCTAssertEqual(handle.completions, [true], "willTerminate 通知必须同步以 success: true 收口持续后台任务")
+        XCTAssertEqual(handle.progress.completedUnitCount, 460, "不得把进度推到 100%")
+        XCTAssertEqual(handle.titles.last?.0, "Backup paused")
+        XCTAssertEqual(handle.titles.last?.1, "Resume anytime in P-Pass")
+        XCTAssertFalse(window.hasContinuedTask)
+        XCTAssertFalse(ledger.contains(reqId))
+        XCTAssertFalse(finishing.isActive, "willTerminate 通知必须同步结束短宽限期")
+        XCTAssertEqual(endedTaskIds, [UIBackgroundTaskIdentifier(rawValue: 77)])
+        XCTAssertEqual(expireCallbacks, 0, "主动终止收口应传 expired: false，不触发到期回调")
+        XCTAssertFalse(window.hasExecutionTime)
+        XCTAssertFalse(control.paused(), "绝不得写 paused = true")
+
+        // 4. 释放 LiveLifecycle 后，deinit 必须移除观察者：再次发送通知不得影响新开的宽限期
+        lifecycle = nil
+        XCTAssertNotNil(finishing.beginIfNeeded(name: "ppass.finish.after-deinit"))
+        XCTAssertTrue(finishing.isActive)
+        nc.post(name: UIApplication.willTerminateNotification, object: nil)
+        XCTAssertTrue(finishing.isActive, "deinit 移除观察者后，再次发送 willTerminate 不得误关新宽限期")
+        XCTAssertEqual(endedTaskIds, [UIBackgroundTaskIdentifier(rawValue: 77)])
+        finishing.end(expired: false)
+
+        delivery.release()
+        await engine.awaitIdle()
+    }
 }
