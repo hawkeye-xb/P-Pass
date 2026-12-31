@@ -10,7 +10,7 @@ Photo backup for families: iPhone and Android phones back up automatically to a 
 
 ## Features
 
-- **Automatic and selective backup**: Photos and videos from your phones are end-to-end encrypted and sent straight to your computer at home; back up by album, by folder, or from a chosen start date, or pick a few photos to send anytime without granting full photo library access.
+- **Automatic and selective backup**: Photos and videos from your phones are end-to-end encrypted and sent straight to your computer at home; back up by album, by folder, or from a chosen start date, or pick a few photos to send anytime without granting full photo library access. Mobile backup tracks three stages (preparing, transferring, and computer confirmation) with incomplete-item details and single-item retry.
 - **Original files, no extra storage overhead**: Every photo and video is saved as a plain original file in a normal folder on your computer—never compressed, with no cloud copies—and deleting photos from your phone never deletes backups on your computer.
 - **Shared family albums and per-device filtering**: Filter the timeline by source device, or create and manage shared family albums where deleting an album removes only the references and never the original files.
 - **Live Photos and Motion Photos**: Apple Live Photos and Android Motion Photos are automatically paired and folded with a `LIVE` badge, play directly in place, and save back to your phone's library in their native format; iPhone supports instant upload for new shots and Wi-Fi-only backfill for older ones.
@@ -20,7 +20,7 @@ Photo backup for families: iPhone and Android phones back up automatically to a 
 - **iOS free trial and one-time unlock**: Desktop (macOS / Windows), Android, and the AGPL-3.0 source code are free to use and build yourself. On iOS, a 30-day base free trial starts from your first backed-up photo: when the base trial ends, only new backups and phone space cleanup pause, and you can manually enable a one-time 7-day free grace extension (if unused) or unlock with a one-time Personal or Family lifetime purchase to resume them; once the 7-day grace period also ends, resuming new backups and cleanup requires a one-time Personal or Family lifetime unlock (check your local App Store). In both read-only states, backed-up photos always remain free to view and save back to your phone ([iOS unlock FAQ](https://p-pass.hawkeye-xb.com/faq/#ios-unlock)).
 - **Cross-platform background continuation**: Android backs up automatically in the background on Wi-Fi; iPhone supports overnight continuation when plugged in on Wi-Fi, and iOS 26+ keeps hand-picked transfers running in the background with progress on the Dynamic Island and lock screen.
 - **External drives and full-library relocation**: Store your photo library on an external drive (safe to eject anytime when idle, with automatic pause on disconnect to protect the index), or relocate the entire library to another folder or drive from desktop without re-pairing phones.
-- **Bilingual interface**: Switch between Follow System, Chinese, and English at any time on both desktop and mobile.
+- **Multi-language interface**: Switch between Follow System, Chinese, and English at any time on desktop and Android; iOS additionally supports German and Japanese.
 
 ## Download
 

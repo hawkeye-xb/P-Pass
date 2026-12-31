@@ -1,0 +1,3 @@
+Fixed drops in large video transfers and long connections.
+Dedup and folder checks now verify disk files to avoid missed uploads or index loss.
+Fixed a security issue. Updating soon is recommended.
