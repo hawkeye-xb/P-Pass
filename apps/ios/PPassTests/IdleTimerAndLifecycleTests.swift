@@ -309,6 +309,124 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertEqual(engine.wakeCalls, 0)
     }
 
+    /// #2554：回前台自动续领接缝单测——绝不在普通冷启动/日常回前台偷领配额；
+    /// 仅当上一轮已授权任务因到期或断网置起 `needsReacquire`、回前台活跃且引擎处于未暂停活跃轮次时才消费一次并续领。
+    func testForegroundAutoReacquireFlowOnlyReacquiresAfterAuthorizedInterrupt() async {
+        let activeSnap = FlowEngine.CycleSnapshot(generation: 11, settledGeneration: 10, isActive: true, activeCycleGeneration: 11)
+        let runningView = EngineView(state: .running, pending: 5)
+
+        // 1. 普通冷启动 / 未曾请求过后台任务（needsReacquire == false）：0 提单
+        var submits: [UInt64] = []
+        var marked: [UInt64] = []
+        var clears = 0
+        var consumes = 0
+        let skippedNormal = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: false,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { runningView },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(skippedNormal)
+        XCTAssertEqual(submits, [])
+        XCTAssertEqual(consumes, 0)
+
+        // 2. 非活跃前台：不提单且保留标记等下次真正回前台
+        let notForeground = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: true,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { false },
+            hasRunnableWorkPath: true,
+            readView: { runningView },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(notForeground)
+        XCTAssertEqual(clears, 0)
+        XCTAssertEqual(submits, [])
+
+        // 3. 用户已暂停或整轮已空闲无待办：清零标记且 0 提单
+        let paused = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: true,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { EngineView(state: .paused, pending: 5) },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(paused)
+        XCTAssertEqual(clears, 1)
+        XCTAssertEqual(submits, [])
+
+        let idleEmpty = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: true,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { EngineView(state: .idle, pending: 0) },
+            hasOpenPicked: false,
+            cycleSnapshot: FlowEngine.CycleSnapshot(generation: 11, settledGeneration: 11, isActive: false),
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { clears += 1 },
+            consumeReacquire: { consumes += 1; return true },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertFalse(idleEmpty)
+        XCTAssertEqual(clears, 2)
+        XCTAssertEqual(submits, [])
+
+        // 4. 满足全部前提：原子消费一次、标显式并恰好续领 1 次
+        var armed = true
+        let ok = await LiveBackend.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: armed,
+            canWrite: true,
+            isPaired: true,
+            isLiveForegroundActive: { true },
+            hasRunnableWorkPath: true,
+            readView: { runningView },
+            hasOpenPicked: false,
+            cycleSnapshot: activeSnap,
+            hasAcceptedQuota: { _ in false },
+            clearReacquire: { armed = false },
+            consumeReacquire: {
+                guard armed else { return false }
+                armed = false
+                consumes += 1
+                return true
+            },
+            markExplicitCycle: { marked.append($0) },
+            requestContinued: { gen in submits.append(gen); return true }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertFalse(armed)
+        XCTAssertEqual(consumes, 1)
+        XCTAssertEqual(marked, [11])
+        XCTAssertEqual(submits, [11])
+    }
+
     // MARK: - TC-CORE-021
 
     func testEmptySceneStatesRejectedAtLiveMainBoundary() async {

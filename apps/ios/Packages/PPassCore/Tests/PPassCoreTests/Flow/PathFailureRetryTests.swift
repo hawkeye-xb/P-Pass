@@ -396,7 +396,8 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         XCTAssertEqual(finalView.state, .idle)
     }
 
-    // INV-2 + INV-4：短重试耗尽仍失败时，如实退出到 .waiting(.desktopUnreachable) 并传 success=false，绝不伪造 setTaskCompleted(success: true)。
+    // INV-2 + #2554：短重试耗尽仍失败时，如实退出到 .waiting(.desktopUnreachable)，
+    // 并按瞬时网络等待报 success=true 安静收口（避免灵动岛假性黄叹号）且置起回前台自动续领标记。
     func testContinuedTaskNeverFakesSuccessWhenPathFailureRetriesExhaust() async throws {
         let dir = TempDir()
         let control = FlowControlStore(directory: dir.url)
@@ -434,7 +435,8 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         rig.delivery.release()
         await eventually("continued task exhausted retries") { handle.completions.get().count == 1 }
 
-        XCTAssertEqual(handle.completions.get(), [false], "重试耗尽退出到 waiting 时绝不能伪造 success: true")
+        XCTAssertEqual(handle.completions.get(), [true], "瞬时网络等待 .desktopUnreachable 应报 success: true 安静收口，避免假性黄叹号")
+        XCTAssertTrue(controller.needsAutoReacquireOnForeground)
         XCTAssertEqual(rig.sleeps.get(), [2_000, 4_000])
         XCTAssertEqual(rig.delivery.requests.get().count, 3)
         let view = await rig.engine.view
@@ -442,7 +444,8 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         XCTAssertEqual(view.waitReason, .desktopUnreachable)
     }
 
-    // INV-3：BGContinuedProcessingTask 的 expirationHandler 在短退避期间触发时立即打断等待、以 false 收口且绝不写入 paused=true。
+    // INV-3 + #2554：BGContinuedProcessingTask 的 expirationHandler 在短退避期间触发时立即打断等待、
+    // 以 true 安静收口（消灭假性黄叹号）、绝不写入 paused=true，并置起回前台自动续领标记。
     func testContinuedTaskExpirationHandlerInterruptsPathFailureBackoffWithoutPausing() async throws {
         let dir = TempDir()
         let control = FlowControlStore(directory: dir.url)
@@ -481,7 +484,8 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         expire()
         await eventually("expiration completed handle") { handle.completions.get().count == 1 }
 
-        XCTAssertEqual(handle.completions.get(), [false])
+        XCTAssertEqual(handle.completions.get(), [true])
+        XCTAssertTrue(controller.needsAutoReacquireOnForeground)
         XCTAssertFalse(window.hasContinuedTask, "expirationHandler 收口后必须关闭 continuedTask 窗口位")
         XCTAssertFalse(control.paused(), "expirationHandler 严禁将 paused 置为 true")
         XCTAssertFalse(FlowControlStore(directory: dir.url).paused())

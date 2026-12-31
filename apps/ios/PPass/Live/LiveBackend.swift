@@ -1355,6 +1355,93 @@ final class LiveBackend: @unchecked Sendable {
         return accepted
     }
 
+    /// 回前台自动续领 `BGContinuedProcessingTask` 的纯策略接缝：
+    /// 仅在上一轮已授权后台任务因系统到期或瞬时断网中断（`needsReacquire == true`）、
+    /// 当前确实位于活跃前台且引擎恢复/处于活跃轮次（未暂停、无既有配额）时消费标记并续领一次。
+    @discardableResult
+    static func reacquireContinuedBackupOnForegroundFlow(
+        needsReacquire: Bool,
+        canWrite: Bool,
+        isPaired: Bool,
+        isLiveForegroundActive: () async -> Bool,
+        hasRunnableWorkPath: Bool,
+        readView: () async -> EngineView,
+        hasOpenPicked: Bool,
+        cycleSnapshot: FlowEngine.CycleSnapshot,
+        hasAcceptedQuota: (UInt64) -> Bool,
+        clearReacquire: () -> Void,
+        consumeReacquire: () -> Bool,
+        markExplicitCycle: (UInt64) -> Void,
+        requestContinued: (UInt64) async -> Bool
+    ) async -> Bool {
+        guard needsReacquire else { return false }
+        guard canWrite, isPaired else {
+            clearReacquire()
+            return false
+        }
+        guard await isLiveForegroundActive() else {
+            return false
+        }
+        let view = await readView()
+        if view.state == .paused {
+            clearReacquire()
+            return false
+        }
+        if !hasRunnableWorkPath || (view.state == .idle && view.pending <= 0 && !hasOpenPicked) {
+            clearReacquire()
+            return false
+        }
+        guard cycleSnapshot.isActive, cycleSnapshot.generation > 0 else {
+            return false
+        }
+        let cycleGeneration = cycleSnapshot.generation
+        if hasAcceptedQuota(cycleGeneration) {
+            clearReacquire()
+            return false
+        }
+        guard consumeReacquire() else { return false }
+        markExplicitCycle(cycleGeneration)
+        return await requestContinued(cycleGeneration)
+    }
+
+    /// 当上一轮已授权的持续后台任务因系统配额到期或瞬时断网中断，回到前台活跃态恢复传输时自动续领一条新配额。
+    @discardableResult
+    func reacquireContinuedBackupOnForegroundIfNeeded() async -> Bool {
+        guard continuedBackup.needsAutoReacquireOnForeground else { return false }
+        let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
+        let hasOpenPicked = picked.hasOpen()
+        let hasWorkPath = (autoRule.stored() ?? false) || hasOpenPicked
+        let pickedReceipt = LiveEngineAdapter.openPickedReceipt(from: picked.currentState())
+        let snap = engine.cycleSnapshot
+        let accepted = await Self.reacquireContinuedBackupOnForegroundFlow(
+            needsReacquire: continuedBackup.needsAutoReacquireOnForeground,
+            canWrite: entitlementAccess.canWriteAndCleanup,
+            isPaired: paired,
+            isLiveForegroundActive: { await MainActor.run { Self.isSystemForegroundActive() } },
+            hasRunnableWorkPath: hasWorkPath,
+            readView: { [engine] in await engine.view },
+            hasOpenPicked: hasOpenPicked,
+            cycleSnapshot: snap,
+            hasAcceptedQuota: { [continuedBackup] gen in continuedBackup.hasAcceptedQuota(forCycleGeneration: gen) },
+            clearReacquire: { [continuedBackup] in continuedBackup.clearAutoReacquireOnForeground() },
+            consumeReacquire: { [continuedBackup] in continuedBackup.consumeAutoReacquireOnForeground() },
+            markExplicitCycle: { [continuedCycleTracker] gen in continuedCycleTracker.markExplicit(cycleGeneration: gen) },
+            requestContinued: { [self] cycleGeneration in
+                await self.requestContinuedBackup(
+                    origin: .foregroundUserAction,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedReceipt?.batchGeneration,
+                    pickedBatchReceipt: pickedReceipt
+                )
+            }
+        )
+        if accepted {
+            logger.log("continued task: auto-reacquired on foreground (cycleGen=\(snap.generation))")
+        }
+        await refreshEngineState()
+        return accepted
+    }
+
     /// 首页「后台继续」轻条点击入口：复用同一 `requestContinuedBackup(origin: .foregroundUserAction, ...)` 为当前活跃轮次申请持续后台任务。
     @discardableResult
     func requestContinuedBackupForCurrentRound() async -> Bool {
@@ -1479,6 +1566,7 @@ final class LiveBackend: @unchecked Sendable {
                     self.scheduler.ensureShortScheduled()
                 }
                 _ = await catchup.appDidBecomeActive()
+                _ = await self.reacquireContinuedBackupOnForegroundIfNeeded()
                 await refreshMediaFacts()
                 if self.entitlementAccess.canWriteAndCleanup {
                     _ = await livePhotoBackfill.runIfAllowed(isForeground: true)
