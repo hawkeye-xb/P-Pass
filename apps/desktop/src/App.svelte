@@ -1022,6 +1022,11 @@
       updatePhase === "installing" ||
       updatePhase === "relaunching"
   );
+  const updateStatusExpanded = $derived(
+    updatePhase === "available" ||
+      updatePhase === "downloading" ||
+      updatePhase === "failed"
+  );
 
   let updateFailure = $state(null);
 
@@ -2168,123 +2173,147 @@
               </div>
             </Card>
 
-            <Card size="flush" class="settings-about-card text-[16px]" data-testid="about-card">
-              <div class="flex items-center justify-between gap-[12px] border-b border-divider px-[22px] py-[10px] text-[15px] font-medium" data-testid="settings-language">
-                <span>{t("ui.language")}</span>
-                <Select.Root
-                  type="single"
-                  value={langPref}
-                  onValueChange={changeLanguage}
-                >
-                  <Select.Trigger
-                    size="sm"
-                    class="min-w-[144px]"
-                    aria-label={t("ui.language")}
-                    data-testid="settings-language-select"
+            <div class="settings-secondary-col flex flex-col gap-[22px]" data-testid="settings-secondary-col">
+              <Card size="flush" class="settings-language-card overflow-visible text-[16px]" data-testid="settings-language-card">
+                <div class="flex min-h-[48px] items-center justify-between gap-[12px] px-[22px] py-[6px] text-[15px] font-medium" data-testid="settings-language">
+                  <span>{t("ui.language")}</span>
+                  <Select.Root
+                    type="single"
+                    value={langPref}
+                    onValueChange={changeLanguage}
                   >
-                    <span data-slot="select-value">{langPrefLabel}</span>
-                  </Select.Trigger>
-                  <Select.Content portalProps={{ disabled: true }} class="z-50 min-w-[144px]">
-                    {#each LANG_OPTIONS as opt (opt.pref)}
-                      <Select.Item value={opt.pref} label={t(opt.label)} />
-                    {/each}
-                  </Select.Content>
-                </Select.Root>
-              </div>
-              <h3 class="m-0 px-[22px] pt-[18px] pb-[6px] text-[15px] font-semibold">{t("ui.about")}</h3>
-              <div class="flex items-center justify-between gap-[12px] px-[22px] py-[10px] text-[15px] font-medium">
-                <span>{t("ui.about_shell_version")}</span>
-                <span class="flex items-center gap-[8px] font-mono text-[13.5px] font-normal text-ink-40" data-testid="about-shell-version">
-                  {#if isTestBuild}
-                    <span class="env-badge" data-testid="about-test-build">{t("ui.env_badge_test")}</span>
-                  {/if}
-                  {shellVersion ? `v${shellVersion}` : "—"}
-                </span>
-              </div>
-              <div class="flex items-center justify-between gap-[12px] px-[22px] py-[10px] text-[15px] font-medium">
-                <span>{t("ui.about_service_version")}</span>
-                <span class="flex items-center gap-[8px] font-mono text-[13.5px] font-normal text-ink-40" data-testid="about-service-version">
-                  {#if versionsDiffer}
-                    <span class="env-badge" data-testid="about-versions-differ">{t("ui.about_versions_differ")}</span>
-                  {/if}
-                  {serviceVersion ? `v${serviceVersion}` : "—"}
-                </span>
-              </div>
-              <div class="flex items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[10px] text-[15px] font-medium">
-                <span>{t("ui.software_update")}</span>
-                <Button variant="secondary" class="h-[30px] min-h-[30px] px-3 text-[13px]" onclick={() => checkForUpdate(true)} disabled={updateBusy}>
-                  {t("ui.check_update")}
-                </Button>
-              </div>
-              <!-- 常驻 role="status" 区域，空闲时零高度。 -->
-              <div role="status" data-testid="update-status" class={updatePhase === "idle" ? "text-[13px] leading-[1.6] text-ink-40" : "border-t border-divider px-[22px] py-[12px] text-[13px] leading-[1.6] text-ink-40"}>
-                {#if updatePhase === "checking"}
-                  <span>{t("ui.update_checking")}</span>
-                {:else if updatePhase === "up-to-date"}
-                  <span>{t("ui.update_up_to_date")}</span>
-                {:else if updatePhase === "available"}
-                  <span>{t("ui.update_available_short", { version: pendingVersion })}</span>
-                {:else if updatePhase === "downloading"}
-                  <span>{t("ui.update_downloading")}{updateProgress === null ? "" : ` ${updateProgress}%`}</span>
-                  {#if updateProgress !== null}
-                    <div
-                      class="mt-[10px] h-2 overflow-hidden rounded-full bg-hairline"
-                      role="progressbar"
-                      aria-label={t("ui.update_downloading")}
-                      aria-valuemin="0"
-                      aria-valuemax="100"
-                      aria-valuenow={updateProgress}
+                    <Select.Trigger
+                      size="sm"
+                      class="min-w-[144px]"
+                      aria-label={t("ui.language")}
+                      data-testid="settings-language-select"
                     >
-                      <div class="h-full rounded-full bg-ink" style="width:{updateProgress}%"></div>
+                      <span data-slot="select-value">{langPrefLabel}</span>
+                    </Select.Trigger>
+                    <Select.Content portalProps={{ disabled: true }} class="z-50 min-w-[144px]">
+                      {#each LANG_OPTIONS as opt (opt.pref)}
+                        <Select.Item value={opt.pref} label={t(opt.label)} />
+                      {/each}
+                    </Select.Content>
+                  </Select.Root>
+                </div>
+              </Card>
+
+              <div class="flex flex-col gap-[8px]" data-testid="settings-about-group">
+                <h3 class="m-0 px-[6px] text-[13px] font-semibold text-ink-60">{t("ui.about")}</h3>
+                <Card size="flush" class="settings-about-card text-[16px]" data-testid="about-card">
+                  <div class="flex min-h-[48px] items-center justify-between gap-[12px] px-[22px] py-[10px] text-[15px] font-medium" data-testid="about-shell-row">
+                    <span>{t("ui.about_shell_version")}</span>
+                    <span class="flex items-center gap-[8px] font-mono text-[13.5px] font-normal text-ink-40" data-testid="about-shell-version">
+                      {#if isTestBuild}
+                        <span class="env-badge" data-testid="about-test-build">{t("ui.env_badge_test")}</span>
+                      {/if}
+                      {shellVersion ? `v${shellVersion}` : "—"}
+                    </span>
+                  </div>
+                  <div class="flex min-h-[48px] items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[10px] text-[15px] font-medium" data-testid="about-service-row">
+                    <span>{t("ui.about_service_version")}</span>
+                    <span class="flex items-center gap-[8px] font-mono text-[13.5px] font-normal text-ink-40" data-testid="about-service-version">
+                      {#if versionsDiffer}
+                        <span class="env-badge" data-testid="about-versions-differ">{t("ui.about_versions_differ")}</span>
+                      {/if}
+                      {serviceVersion ? `v${serviceVersion}` : "—"}
+                    </span>
+                  </div>
+                  <div class="grid min-h-[48px] grid-cols-[minmax(0,1fr)_auto] items-center gap-x-[12px] border-t border-divider px-[22px] py-[9px] text-[15px] font-medium" data-testid="about-update-row">
+                    <span class="min-w-0">{t("ui.software_update")}</span>
+                    <Button
+                      variant="secondary"
+                      class={updatePhase !== "idle" && !updateStatusExpanded
+                        ? "col-start-2 row-start-1 row-span-2 self-center h-[30px] min-h-[30px] shrink-0 px-3 text-[13px]"
+                        : "col-start-2 row-start-1 h-[30px] min-h-[30px] shrink-0 px-3 text-[13px]"}
+                      onclick={() => checkForUpdate(true)}
+                      disabled={updateBusy}
+                    >
+                      {t("ui.check_update")}
+                    </Button>
+                    <!-- 常驻 role="status" 区域，空闲时零高度，状态切换复用同一 DOM 节点（ARIA22）。 -->
+                    <div
+                      role="status"
+                      data-testid="update-status"
+                      class={updatePhase === "idle"
+                        ? "col-span-2 text-[13px] font-normal leading-[1.45] text-ink-40"
+                        : updateStatusExpanded
+                          ? "col-span-2 mt-[8px] text-[13px] font-normal leading-[1.5] text-ink-40"
+                          : "col-start-1 row-start-2 mt-[2px] text-[13px] font-normal leading-[1.45] text-ink-40"}
+                    >
+                      {#if updatePhase === "checking"}
+                        <span>{t("ui.update_checking")}</span>
+                      {:else if updatePhase === "up-to-date"}
+                        <span>{t("ui.update_up_to_date")}</span>
+                      {:else if updatePhase === "available"}
+                        <span>{t("ui.update_available_short", { version: pendingVersion })}</span>
+                      {:else if updatePhase === "downloading"}
+                        <span>{t("ui.update_downloading")}{updateProgress === null ? "" : ` ${updateProgress}%`}</span>
+                        {#if updateProgress !== null}
+                          <div
+                            class="mt-[8px] h-2 overflow-hidden rounded-full bg-hairline"
+                            role="progressbar"
+                            aria-label={t("ui.update_downloading")}
+                            aria-valuemin="0"
+                            aria-valuemax="100"
+                            aria-valuenow={updateProgress}
+                          >
+                            <div class="h-full rounded-full bg-ink" style="width:{updateProgress}%"></div>
+                          </div>
+                        {/if}
+                      {:else if updatePhase === "installing"}
+                        <span>{t("ui.update_installing")}</span>
+                      {:else if updatePhase === "installed" || updatePhase === "relaunching"}
+                        <span>{t("ui.update_installed_state")}</span>
+                      {:else if updatePhase === "failed"}
+                        <div class="flex flex-wrap items-center justify-between gap-[10px]">
+                          <span role="alert" class="min-w-0 flex-1 text-act">{updateError?.text}{#if updateError}<span class="mt-[2px] block text-[12px]">{errCodeLine(updateError)}</span>{/if}</span>
+                          <Button variant="secondary" class="h-[30px] min-h-[30px] shrink-0 px-3 text-[13px]" onclick={() => checkForUpdate(true)}>
+                            {t("ui.update_retry")}
+                          </Button>
+                        </div>
+                      {/if}
+                    </div>
+                  </div>
+                  {#if shellIsStale}
+                    <div class="flex min-h-[48px] items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[10px] text-[15px] font-medium">
+                      <span>{t("ui.shell_restart_needed", { version: installedVersion })}</span>
+                      <Button variant="secondary" onclick={relaunchShellNow} disabled={updateBusy}>
+                        {t("ui.restart_app_now")}
+                      </Button>
                     </div>
                   {/if}
-                {:else if updatePhase === "installing"}
-                  <span>{t("ui.update_installing")}</span>
-                {:else if updatePhase === "installed" || updatePhase === "relaunching"}
-                  <span>{t("ui.update_installed_state")}</span>
-                {:else if updatePhase === "failed"}
-                  <span role="alert" class="text-act">{updateError?.text}{#if updateError}<span class="mt-[2px] block text-[12px]">{errCodeLine(updateError)}</span>{/if}</span>
-                  <Button variant="secondary" class="ml-[10px]" onclick={() => checkForUpdate(true)}>
-                    {t("ui.update_retry")}
-                  </Button>
-                {/if}
+                  {#if serviceIsStale && kernelPhase === "restarting"}
+                    <p class="m-0 flex min-h-[48px] items-center border-t border-divider px-[22px] py-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.kernel_converge_restarting")}</p>
+                  {:else if serviceIsStale}
+                    <div class="flex min-h-[48px] items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[10px] text-[15px] font-medium">
+                      <span>{t("ui.restart_service")}</span>
+                      <Button variant="secondary" onclick={() => restartDaemonProcess("update")} disabled={restartingService}>
+                        {restartingService ? t("ui.restarting_service") : t("ui.restart_service_btn")}
+                      </Button>
+                    </div>
+                    <p class="m-0 border-t border-divider px-[22px] py-[10px] text-[13px] leading-[1.6] text-ink-40">{kernelPhase === "deferred" ? t("ui.kernel_converge_deferred") : t("ui.restart_service_hint")}</p>
+                  {/if}
+                  {#each aboutLinks(getLocale()) as link (link.id)}
+                    <button
+                      type="button"
+                      class="flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-[12px] border-t border-divider bg-transparent px-[22px] py-[10px] text-left font-sans text-[15px] font-medium text-ink transition-colors outline-none hover:bg-paper/70 focus-visible:ring-2 focus-visible:ring-ring"
+                      data-testid={`about-link-${link.id}`}
+                      onclick={() => openAboutLink(link.url)}
+                    >
+                      <span>{t(link.labelKey)}</span>
+                      <span class="flex items-center gap-[6px] text-[13.5px] font-normal text-ink-40">
+                        {#if link.valueKey || link.value}
+                          <span>{link.valueKey ? t(link.valueKey) : link.value}</span>
+                        {/if}
+                        <ExternalLinkIcon class="size-[15px] shrink-0" aria-hidden="true" />
+                      </span>
+                    </button>
+                  {/each}
+                </Card>
               </div>
-              {#if shellIsStale}
-                <div class="flex items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[13px] text-[15px] font-medium">
-                  <span>{t("ui.shell_restart_needed", { version: installedVersion })}</span>
-                  <Button variant="secondary" onclick={relaunchShellNow} disabled={updateBusy}>
-                    {t("ui.restart_app_now")}
-                  </Button>
-                </div>
-              {/if}
-              {#if serviceIsStale && kernelPhase === "restarting"}
-                <p class="m-0 border-t border-divider px-[22px] py-[13px] text-[13px] leading-[1.6] text-ink-40">{t("ui.kernel_converge_restarting")}</p>
-              {:else if serviceIsStale}
-                <div class="flex items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[13px] text-[15px] font-medium">
-                  <span>{t("ui.restart_service")}</span>
-                  <Button variant="secondary" onclick={() => restartDaemonProcess("update")} disabled={restartingService}>
-                    {restartingService ? t("ui.restarting_service") : t("ui.restart_service_btn")}
-                  </Button>
-                </div>
-                <p class="m-0 border-t border-divider px-[22px] py-[12px] text-[13px] leading-[1.6] text-ink-40">{kernelPhase === "deferred" ? t("ui.kernel_converge_deferred") : t("ui.restart_service_hint")}</p>
-              {/if}
-              {#each aboutLinks(getLocale()) as link (link.id)}
-                <button
-                  type="button"
-                  class="flex w-full cursor-pointer items-center justify-between gap-[12px] border-t border-divider bg-transparent px-[22px] py-[12px] text-left font-sans text-[15px] font-medium text-ink transition-colors outline-none hover:bg-paper/70 focus-visible:ring-2 focus-visible:ring-ring"
-                  data-testid={`about-link-${link.id}`}
-                  onclick={() => openAboutLink(link.url)}
-                >
-                  <span>{t(link.labelKey)}</span>
-                  <span class="flex items-center gap-[6px] text-[13.5px] font-normal text-ink-40">
-                    {#if link.valueKey || link.value}
-                      <span>{link.valueKey ? t(link.valueKey) : link.value}</span>
-                    {/if}
-                    <ExternalLinkIcon class="size-[15px] shrink-0" aria-hidden="true" />
-                  </span>
-                </button>
-              {/each}
-            </Card>
+            </div>
 
             {#if canStopService(serviceState)}
               <Card
@@ -2611,7 +2640,9 @@
     align-items: start;
     gap: 22px;
   }
+  .settings-secondary-col,
   :global(.settings-library-card),
+  :global(.settings-language-card),
   :global(.settings-about-card),
   :global(.settings-danger-card) {
     min-width: 0;
@@ -2637,7 +2668,7 @@
       grid-column: 1;
       grid-row: 2;
     }
-    :global(.settings-about-card) {
+    .settings-secondary-col {
       grid-column: 2;
       grid-row: 1 / span 2;
     }

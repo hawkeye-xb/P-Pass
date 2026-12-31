@@ -48,6 +48,7 @@ vi.mock("./lib/updateFlow.js", () => ({ runUpdate: vi.fn(async () => {}) }));
 import { open as openDialog, confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { runUpdate } from "./lib/updateFlow.js";
 import App from "./App.svelte";
 import Wizard from "./Wizard.svelte";
 import WizardWindows from "./WizardWindows.svelte";
@@ -416,11 +417,12 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(screen.queryByTestId("settings-primary-col")).toBeNull();
     expect(Array.from(layers.children).map((el) => el.getAttribute("data-testid"))).toEqual([
       "settings-library-card",
-      "about-card",
+      "settings-secondary-col",
       "settings-danger-zone",
     ]);
     expect(tokensOf(layers.children[0]).has("settings-library-card")).toBe(true);
-    expect(tokensOf(layers.children[1]).has("settings-about-card")).toBe(true);
+    expect(tokensOf(layers.children[1]).has("settings-secondary-col")).toBe(true);
+    expect(tokensOf(layers.children[1]).has("gap-[22px]")).toBe(true);
     expect(tokensOf(layers.children[2]).has("settings-danger-card")).toBe(true);
 
     // ① 核心区：路径、磁盘水位、打开/搬迁交互（更改照片库位置默认折叠降权，展开后触发）
@@ -445,18 +447,28 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       title: "更改照片库位置",
     });
 
-    // ② 常规与支持：语言行置顶且保持标准行高与单焦点环，壳版本（含测试版徽标）与服务版本在软件更新上方，检查更新按钮紧凑
-    const aboutCard = screen.getByTestId("about-card");
-    const langRow = within(aboutCard).getByTestId("settings-language");
+    // ② 右列拆分组：独立语言卡 + 独立「关于」分组（标题在卡外顶部）+ 统一 48px 行高与分割线
+    const secondaryCol = screen.getByTestId("settings-secondary-col");
+    const langCard = within(secondaryCol).getByTestId("settings-language-card");
+    const aboutGroup = within(secondaryCol).getByTestId("settings-about-group");
+    const aboutCard = within(aboutGroup).getByTestId("about-card");
+    expect(langCard.getAttribute("data-size")).toBe("flush");
+    expect(aboutCard.getAttribute("data-size")).toBe("flush");
+    expect(aboutCard.contains(langCard)).toBe(false);
+    expect(aboutCard.querySelector("h3")).toBeNull();
+    const aboutHeading = within(aboutGroup).getByRole("heading", { level: 3, name: "关于" });
+    expect(aboutCard.contains(aboutHeading)).toBe(false);
+
+    const langRow = within(langCard).getByTestId("settings-language");
+    expect(aboutCard.contains(langRow)).toBe(false);
     const langRowTokens = tokensOf(langRow);
     expect(langRowTokens.has("flex")).toBe(true);
+    expect(langRowTokens.has("min-h-[48px]")).toBe(true);
     expect(langRowTokens.has("items-center")).toBe(true);
     expect(langRowTokens.has("justify-between")).toBe(true);
     expect(langRowTokens.has("gap-[12px]")).toBe(true);
-    expect(langRowTokens.has("border-b")).toBe(true);
-    expect(langRowTokens.has("border-divider")).toBe(true);
     expect(langRowTokens.has("px-[22px]")).toBe(true);
-    expect(langRowTokens.has("py-[10px]")).toBe(true);
+    expect(langRowTokens.has("border-b")).toBe(false);
     const langTrigger = within(langRow).getByTestId("settings-language-select");
     const triggerTokens = tokensOf(langTrigger);
     expect(langTrigger.getAttribute("data-size")).toBe("sm");
@@ -464,7 +476,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(triggerTokens.has("outline-none")).toBe(true);
     expect(triggerTokens.has("focus-visible:ring-2")).toBe(true);
     expect(triggerTokens.has("focus-visible:ring-ring")).toBe(true);
-    expect(aboutCard.firstElementChild).toBe(langRow);
+    expect(langCard.firstElementChild).toBe(langRow);
 
     const shellRow = screen.getByTestId("about-shell-version");
     expect(shellRow.textContent).toContain("v0.6.0");
@@ -476,7 +488,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(tokensOf(checkBtn).has("h-[30px]")).toBe(true);
     expect(tokensOf(checkBtn).has("min-h-[30px]")).toBe(true);
 
-    // 确认 DOM 顺序：壳版本 → 服务版本 → 检查更新 → 外链
+    // 确认 DOM 顺序：壳版本 → 服务版本 → 检查更新（含内联更新状态）→ 外链，且全行统一 48px 最小高与水平内边距
     const cardChildren = Array.from(aboutCard.children);
     const shellIdx = cardChildren.findIndex((el) => el.contains(shellRow));
     const serviceIdx = cardChildren.findIndex((el) => el.contains(serviceRow));
@@ -485,6 +497,31 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(shellIdx).toBeLessThan(serviceIdx);
     expect(serviceIdx).toBeLessThan(updateIdx);
     expect(updateIdx).toBeLessThan(linkIdx);
+    expect(linkIdx).toBe(updateIdx + 1);
+
+    const shellRowEl = cardChildren[shellIdx];
+    const serviceRowEl = cardChildren[serviceIdx];
+    const updateRowEl = cardChildren[updateIdx];
+    const linkRowEl = cardChildren[linkIdx];
+    for (const rowEl of [shellRowEl, serviceRowEl, updateRowEl, linkRowEl]) {
+      const toks = tokensOf(rowEl);
+      expect(toks.has("min-h-[48px]")).toBe(true);
+      expect(toks.has("px-[22px]")).toBe(true);
+    }
+    expect(tokensOf(shellRowEl).has("border-t")).toBe(false);
+    for (const rowEl of [serviceRowEl, updateRowEl, linkRowEl]) {
+      const toks = tokensOf(rowEl);
+      expect(toks.has("border-t")).toBe(true);
+      expect(toks.has("border-divider")).toBe(true);
+    }
+
+    // 短更新状态（「已是最新版本。」）收进「软件更新」行内，不再单起带顶部分割线的独立区块
+    const updateStatus = within(updateRowEl).getByTestId("update-status");
+    expect(updateStatus.getAttribute("role")).toBe("status");
+    expect(updateStatus.textContent).toContain("已是最新版本");
+    expect(tokensOf(updateStatus).has("border-t")).toBe(false);
+    expect(tokensOf(updateStatus).has("col-start-1")).toBe(true);
+    expect(tokensOf(updateStatus).has("row-start-2")).toBe(true);
 
     // 先清空挂载期自动检查记录，再点击「检查更新」，确保只测点击本身
     checkUpdate.mockClear();
@@ -513,6 +550,79 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     await vi.advanceTimersByTimeAsync(0);
     expect(confirmDialog).toHaveBeenCalled();
     expect(invokeMock).toHaveBeenCalledWith("stop_daemon");
+  });
+
+  it("#2551 软件更新状态常驻复用同一节点（ARIA22）：短状态行内展示、进度与失败跨全宽且均无独立顶部分割线", async () => {
+    setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
+    let releaseStatus;
+    const statusGate = new Promise((r) => (releaseStatus = r));
+    const baseInvoke = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (daemonMethodOf(cmd) === "status") return statusGate.then(() => baseInvoke(cmd, args));
+      return baseInvoke(cmd, args);
+    });
+
+    let resolveCheck;
+    checkUpdate.mockImplementationOnce(() => new Promise((r) => (resolveCheck = r)));
+
+    await openApp("#/settings");
+
+    const updateRow = screen.getByTestId("about-update-row");
+    const statusNode = within(updateRow).getByTestId("update-status");
+    const checkBtn = within(updateRow).getByRole("button", { name: "检查更新" });
+
+    // 1. idle：常驻挂载且为空，零顶边距与零分割线
+    expect(statusNode.getAttribute("role")).toBe("status");
+    expect(statusNode.textContent.trim()).toBe("");
+    expect(tokensOf(statusNode).has("border-t")).toBe(false);
+    expect(tokensOf(statusNode).has("mt-[2px]")).toBe(false);
+    expect(tokensOf(statusNode).has("mt-[8px]")).toBe(false);
+
+    // 2. checking：复用同一 DOM 节点，短状态收进左列次级文案，检查更新按钮跨两行居中
+    releaseStatus();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(within(updateRow).getByTestId("update-status")).toBe(statusNode);
+    expect(statusNode.textContent).toContain("正在检查更新");
+    expect(tokensOf(statusNode).has("border-t")).toBe(false);
+    expect(tokensOf(statusNode).has("col-start-1")).toBe(true);
+    expect(tokensOf(statusNode).has("row-start-2")).toBe(true);
+    expect(tokensOf(checkBtn).has("row-span-2")).toBe(true);
+
+    // 3. up-to-date：同一节点更新为「已是最新版本。」，不单起分割线行
+    resolveCheck(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(within(updateRow).getByTestId("update-status")).toBe(statusNode);
+    expect(statusNode.textContent).toContain("已是最新版本");
+    expect(tokensOf(statusNode).has("border-t")).toBe(false);
+    expect(tokensOf(statusNode).has("col-start-1")).toBe(true);
+    expect(tokensOf(statusNode).has("row-start-2")).toBe(true);
+
+    // 4. downloading：同一节点跨两列承载 progressbar，仍在 role="status" 内且无顶部分割线
+    let rejectDownload;
+    checkUpdate.mockResolvedValueOnce({ version: "9.9.9" });
+    confirmDialog.mockResolvedValueOnce(true);
+    runUpdate.mockImplementationOnce(({ onPhase, onProgress }) => {
+      onPhase("downloading");
+      onProgress(42);
+      return new Promise((_, reject) => (rejectDownload = reject));
+    });
+    await fireEvent.click(checkBtn);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(within(updateRow).getByTestId("update-status")).toBe(statusNode);
+    expect(tokensOf(statusNode).has("border-t")).toBe(false);
+    expect(tokensOf(statusNode).has("col-span-2")).toBe(true);
+    expect(tokensOf(checkBtn).has("row-span-2")).toBe(false);
+    const progressbar = within(statusNode).getByRole("progressbar", { name: "正在下载更新…" });
+    expect(progressbar.getAttribute("aria-valuenow")).toBe("42");
+
+    // 5. failed：同一节点切换为 alert + 重试按钮，仍无独立分割线
+    rejectDownload(new Error("download failed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(within(updateRow).getByTestId("update-status")).toBe(statusNode);
+    expect(tokensOf(statusNode).has("border-t")).toBe(false);
+    expect(tokensOf(statusNode).has("col-span-2")).toBe(true);
+    expect(within(statusNode).getByRole("alert").textContent).toContain("更新");
+    expect(within(statusNode).getByRole("button", { name: "重试" })).toBeTruthy();
   });
 
   it("#2227 920×600 最小窗口下设置页语言行与下拉宽度约束不超宽、单行容纳且不溢屏", async () => {
@@ -549,6 +659,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       configurable: true,
       get() {
         if (this.matches?.("main.content")) return CONTENT_W;
+        if (this.getAttribute?.("data-testid") === "settings-language-card") return INNER_W;
         if (this.getAttribute?.("data-testid") === "about-card") return INNER_W;
         if (this.getAttribute?.("data-testid") === "settings-language") return INNER_W;
         return 0;
@@ -894,7 +1005,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     const layers = screen.getByTestId("settings-layers");
     expect(Array.from(layers.children).map((el) => el.getAttribute("data-testid"))).toEqual([
       "settings-library-card",
-      "about-card",
+      "settings-secondary-col",
       "settings-danger-zone",
     ]);
   });
