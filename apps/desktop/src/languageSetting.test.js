@@ -238,8 +238,10 @@ describe("#2227 设置页恢复语言切换入口（跟随系统 / 中文 / Engl
     location.hash = "#/settings";
     render(App);
 
-    const aboutCard = await screen.findByTestId("about-card");
-    const row = within(aboutCard).getByTestId("settings-language");
+    const langCard = await screen.findByTestId("settings-language-card");
+    const aboutCard = screen.getByTestId("about-card");
+    expect(aboutCard.contains(langCard)).toBe(false);
+    const row = within(langCard).getByTestId("settings-language");
     expect(row.textContent).toContain("语言");
     expect(row.querySelector("select")).toBeNull();
 
