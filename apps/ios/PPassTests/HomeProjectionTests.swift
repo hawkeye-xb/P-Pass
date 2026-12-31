@@ -341,4 +341,55 @@ final class HomeProjectionTests: XCTestCase {
         // 5. safe：仅 allSafeAllowed 且无等待/进行中/异常
         XCTAssertEqual(P.heroSurfaceTone(autoRule: true, render: .triplet, uiState: .allSafe(ingested: 10), triplet: done, fromTodayEmpty: false, allSafeAllowed: true), .safe)
     }
+
+    /// #2554：手选批次进行中（`open > 0 && !interrupted`）直接把真实序号投进 `backupUiState`，
+    /// 不再回落为误导性的 `1 / 1`；暂停或无活跃手选时恢复常规状态与自动轮次序号。
+    func test_picked_batch_replaces_transfer_ordinal_while_open_and_not_interrupted() {
+        let running = EngineSnapshot(
+            state: .running,
+            pending: 0,
+            doneThisRound: 0,
+            currentFileName: "PICK_1.HEIC",
+            currentOrderId: 1,
+            currentBytesSent: 500,
+            currentTotalBytes: 1_000
+        )
+        let batchStart = PickedBatchSummary(total: 2, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false)
+        XCTAssertEqual(
+            P.backupUiState(facts(running), noAlbums: false, pickedBatch: batchStart),
+            .sending(done: 1, total: 2, currentFile: "PICK_1.HEIC")
+        )
+
+        let batchSecond = PickedBatchSummary(total: 2, delivered: 1, alreadyThere: 0, failed: 0, interrupted: false)
+        XCTAssertEqual(
+            P.backupUiState(facts(running), noAlbums: false, pickedBatch: batchSecond),
+            .sending(done: 2, total: 2, currentFile: "PICK_1.HEIC")
+        )
+
+        var icloudView = EngineSnapshot(state: .running, pending: 0, doneThisRound: 0)
+        icloudView.fetchingFileName = "PICK_2.MOV"
+        icloudView.fetchingFromICloud = true
+        icloudView.fetchingFraction = 0.6
+        XCTAssertEqual(
+            P.backupUiState(facts(icloudView), noAlbums: false, pickedBatch: batchSecond),
+            .fetchingFromICloud(done: 2, total: 2, currentFile: "PICK_2.MOV", fraction: 0.6)
+        )
+
+        // 暂停态保持 .paused，不额外衍生手选行
+        let paused = EngineSnapshot(state: .paused, pending: 0, doneThisRound: 0)
+        XCTAssertEqual(P.backupUiState(facts(paused), noAlbums: false, pickedBatch: batchStart), .paused)
+
+        // 已中断或已结项批次不再覆盖自动轮次序号
+        let autoRunning = EngineSnapshot(state: .running, pending: 4, doneThisRound: 1, currentFileName: "AUTO.HEIC", currentOrderId: 9)
+        let interruptedBatch = PickedBatchSummary(total: 5, delivered: 1, alreadyThere: 0, failed: 0, interrupted: true)
+        XCTAssertEqual(
+            P.backupUiState(facts(autoRunning), noAlbums: false, pickedBatch: interruptedBatch),
+            .sending(done: 2, total: 5, currentFile: "AUTO.HEIC")
+        )
+        let settledBatch = PickedBatchSummary(total: 2, delivered: 2, alreadyThere: 0, failed: 0, interrupted: false)
+        XCTAssertEqual(
+            P.backupUiState(facts(autoRunning), noAlbums: false, pickedBatch: settledBatch),
+            .sending(done: 2, total: 5, currentFile: "AUTO.HEIC")
+        )
+    }
 }

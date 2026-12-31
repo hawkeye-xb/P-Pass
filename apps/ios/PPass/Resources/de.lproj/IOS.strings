@@ -142,7 +142,6 @@
 "continued_backup_waiting_foreground_subtitle" = "Zurück zu P-Pass, um fortzufahren";
 "hero_continued_backup_prompt_hint" = "Sperren oder Wechseln kann die Übertragung pausieren";
 "hero_continued_backup_prompt_action" = "Im Hintergrund";
-"hero_continued_backup_granted_hint" = "Hintergrundübertragung aktiv. Du kannst die App wechseln oder sperren.";
 "hero_continued_backup_refused_hint" = "Hintergrundzeit ist derzeit nicht verfügbar. Lasse diesen Bildschirm geöffnet.";
 
 "review_prompt_banner_body" = "%ld Fotos gesichert. Wenn dir P-Pass hilft, freuen wir uns über eine Bewertung.";

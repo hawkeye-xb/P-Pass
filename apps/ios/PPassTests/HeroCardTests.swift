@@ -20,15 +20,22 @@ final class HeroCardTests: XCTestCase {
         }
         func retrySyncItem(_ id: SyncItem.ID) async throws -> Bool { onRetry?(id); return true }
         var stubFacts: FlowFacts
-        init(facts: FlowFacts) { self.stubFacts = facts }
+        var stubPicked: PickedBatchSummary?
+        var stubBanner: ContinuedBackupBannerState
+        init(facts: FlowFacts, picked: PickedBatchSummary? = nil, banner: ContinuedBackupBannerState = .hidden) {
+            self.stubFacts = facts
+            self.stubPicked = picked
+            self.stubBanner = banner
+        }
         func facts() -> FlowFacts { stubFacts }
         func observe(_ onChange: @escaping () -> Void) {}
         func pauseOrResume() async {}
         func wake() async {}
+        func continuedBackupBanner() -> ContinuedBackupBannerState { stubBanner }
         func autoRule() -> Bool { true }
         func setAutoRule(_ on: Bool) throws {}
         func sendAllowedPhotos() async -> Int { 0 }
-        func pickedSummary() -> PickedBatchSummary? { nil }
+        func pickedSummary() -> PickedBatchSummary? { stubPicked }
         func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int { items.count }
         func retryFailed() async throws {}
         func remainingSnapshot() async throws -> RemainingSnapshot { throw FakeBackendError.demoHasNoLedger }
@@ -150,7 +157,8 @@ final class HeroCardTests: XCTestCase {
 
     private func measureHeroLayout(
         app: AppModel,
-        sizeCategory: ContentSizeCategory
+        sizeCategory: ContentSizeCategory,
+        probe: SyncRenderProbe? = nil
     ) throws -> (cellHeight: CGFloat, frames: [String: CGRect]) {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
@@ -178,6 +186,7 @@ final class HeroCardTests: XCTestCase {
             .ppList()
             .ppCardSpacing()
             .environment(\.sizeCategory, sizeCategory)
+            .environment(\.syncRenderProbe, probe)
         )
         let host = UIHostingController(rootView: view)
         let window = UIWindow(windowScene: scene)
@@ -197,13 +206,22 @@ final class HeroCardTests: XCTestCase {
         return (cell.frame.height, measured)
     }
 
-    private func makeHeroApp(state: GlobalState, pending: Int, currentFile: String? = nil, bytesSent: Int64 = 0, totalBytes: Int64 = 0) -> AppModel {
+    private func makeHeroApp(
+        state: GlobalState,
+        pending: Int,
+        currentFile: String? = nil,
+        bytesSent: Int64 = 0,
+        totalBytes: Int64 = 0,
+        doneThisRound: Int = 11,
+        picked: PickedBatchSummary? = nil,
+        banner: ContinuedBackupBannerState = .hidden
+    ) -> AppModel {
         let fake = FakeBackend.make(.allSafe)
         let facts = FlowFacts(
             view: EngineSnapshot(
                 state: state,
                 pending: pending,
-                doneThisRound: 11,
+                doneThisRound: doneThisRound,
                 currentFileName: currentFile,
                 currentOrderId: currentFile == nil ? nil : 1,
                 currentBytesSent: bytesSent,
@@ -213,7 +231,7 @@ final class HeroCardTests: XCTestCase {
             inScopeTotal: 100,
             lastSuccessAt: Int64(Date().timeIntervalSince1970 * 1000) - 42 * 60_000
         )
-        let engine = StubHeroEngine(facts: facts)
+        let engine = StubHeroEngine(facts: facts, picked: picked, banner: banner)
         let backend = Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine)
         return AppModel(backend: backend)
     }
@@ -445,5 +463,69 @@ final class HeroCardTests: XCTestCase {
         XCTAssertLessThanOrEqual(row.height, 52.5)
         XCTAssertGreaterThan(idleLine.height, 10)
         assertFrameContained("idle_auto_hint", idleLine, in: row)
+    }
+
+    /// #2554：真机跳高回归——空闲、手选传输、`.granted` 后台已生效传输、手选暂停四态整卡高度严格一致（0pt 跳动）；
+    /// 手选传输中 `progressRow` 第 2 行直接展示手选批次真实序号（如「第 1 / 2 张」），底部无重复 `pickedStatus` 和 `.granted` 附加行。
+    func testHeroCardHeightIsZeroJumpAcrossIdlePickedSendingGrantedAndPaused() throws {
+        L.apply(.zh)
+        defer { L.reset() }
+
+        let openPicked = PickedBatchSummary(total: 2, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false)
+        let idleApp = makeHeroApp(state: .idle, pending: 0, doneThisRound: 0)
+        let pickedSendingApp = makeHeroApp(
+            state: .running,
+            pending: 0,
+            currentFile: "PICK_1.HEIC",
+            bytesSent: 4_000_000,
+            totalBytes: 12_000_000,
+            doneThisRound: 0,
+            picked: openPicked,
+            banner: .hidden
+        )
+        let grantedSendingApp = makeHeroApp(
+            state: .running,
+            pending: 0,
+            currentFile: "PICK_1.HEIC",
+            bytesSent: 4_000_000,
+            totalBytes: 12_000_000,
+            doneThisRound: 0,
+            picked: openPicked,
+            banner: .granted
+        )
+        let pausedPickedApp = makeHeroApp(
+            state: .paused,
+            pending: 0,
+            doneThisRound: 0,
+            picked: openPicked,
+            banner: .hidden
+        )
+
+        XCTAssertEqual(pickedSendingApp.uiState, .sending(done: 1, total: 2, currentFile: "PICK_1.HEIC"))
+        XCTAssertEqual(grantedSendingApp.uiState, .sending(done: 1, total: 2, currentFile: "PICK_1.HEIC"))
+        XCTAssertEqual(pausedPickedApp.uiState, .paused)
+
+        let pickedProbe = SyncRenderProbe()
+        let idle = try measureHeroLayout(app: idleApp, sizeCategory: .large)
+        let pickedSending = try measureHeroLayout(app: pickedSendingApp, sizeCategory: .large, probe: pickedProbe)
+        let grantedSending = try measureHeroLayout(app: grantedSendingApp, sizeCategory: .large)
+        let pausedPicked = try measureHeroLayout(app: pausedPickedApp, sizeCategory: .large)
+
+        XCTAssertEqual(pickedSending.cellHeight, idle.cellHeight, accuracy: 1.0,
+                       "手选传输(\(pickedSending.cellHeight)) 与空闲态(\(idle.cellHeight)) 整卡高度必须 0 跳动")
+        XCTAssertEqual(grantedSending.cellHeight, idle.cellHeight, accuracy: 1.0,
+                       ".granted 传输(\(grantedSending.cellHeight)) 与空闲态(\(idle.cellHeight)) 整卡高度必须 0 跳动")
+        XCTAssertEqual(pausedPicked.cellHeight, idle.cellHeight, accuracy: 1.0,
+                       "手选暂停(\(pausedPicked.cellHeight)) 与空闲态(\(idle.cellHeight)) 整卡高度必须 0 跳动")
+
+        XCTAssertNil(pickedSending.frames["hero_continued_strip"], "普通手选传输不得额外渲染底条")
+        XCTAssertNil(grantedSending.frames["hero_continued_strip"], ".granted 态顶部已有灵动岛，底部不得再额外渲染附加行")
+        XCTAssertNil(pausedPicked.frames["hero_continued_strip"], "暂停态不得渲染底条")
+
+        let expectedDetail = L.f("state_sending_detail", TransferText.bytes(4_000_000, 12_000_000)!, 1, 2)
+        XCTAssertTrue(pickedProbe.texts.values.contains(expectedDetail),
+                      "progressRow 第 2 行应直接展示手选批次真实序号「\(expectedDetail)」，实际：\(pickedProbe.texts.values)")
+        XCTAssertFalse(pickedProbe.texts.values.contains { $0.contains("正在传") },
+                       "不得在 progressRow 下方再叠一层重复 pickedStatus")
     }
 }

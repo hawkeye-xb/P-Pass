@@ -162,7 +162,6 @@
 "continued_backup_waiting_foreground_subtitle" = "Return to P-Pass to resume";
 "hero_continued_backup_prompt_hint" = "Locking or leaving may pause this transfer";
 "hero_continued_backup_prompt_action" = "Continue in background";
-"hero_continued_backup_granted_hint" = "Background transfer is active. You can switch apps or lock the screen.";
 "hero_continued_backup_refused_hint" = "Background time isn't available right now. Keep this screen open to finish.";
 
 /* #2246: iOS-only quiet review prompt banner and persistent More screen App Store rating entry (no StoreKit modal popup). */

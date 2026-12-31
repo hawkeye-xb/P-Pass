@@ -74,7 +74,7 @@ struct HeroCard: View {
                         .reportHeroFrame("hero_divider")
                         .padding(.top, PPUI.Layout.heroDividerAbove).padding(.bottom, PPUI.Layout.heroDividerBelow)
                     progressRow
-                    if app.continuedBackupBanner != .hidden {
+                    if app.continuedBackupBanner == .prompt || app.continuedBackupBanner == .refused {
                         HeroContinuedBackupStripView(
                             state: app.continuedBackupBanner,
                             requestInFlight: app.continuedBackupRequestInFlight,
@@ -82,11 +82,6 @@ struct HeroCard: View {
                         )
                         .padding(.top, 8)
                     }
-                }
-                if let line = HomeProjection.pickedLine(app.pickedBatch) {
-                    Text(line).font(PPFont.sans(PPUI.TextSize.statusLine, .medium, relativeTo: .footnote))
-                        .foregroundStyle(PPColor.ink60).padding(.top, 8)
-                        .accessibilityIdentifier("pickedStatus")
                 }
             }
             .padding(.top, 6)
@@ -363,7 +358,7 @@ struct HeroContinuedBackupStripView: View {
 
     var body: some View {
         switch state {
-        case .hidden:
+        case .hidden, .granted:
             EmptyView()
         case .prompt:
             ViewThatFits(in: .horizontal) {
@@ -389,14 +384,6 @@ struct HeroContinuedBackupStripView: View {
             .reportHeroFrame("hero_continued_strip")
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("heroContinuedBackupPrompt")
-        case .granted:
-            Text(L.s("hero_continued_backup_granted_hint"))
-                .font(PPFont.footnote)
-                .foregroundStyle(PPColor.ink60)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .reportHeroFrame("hero_continued_strip")
-                .accessibilityIdentifier("heroContinuedBackupGranted")
         case .refused:
             Text(L.s("hero_continued_backup_refused_hint"))
                 .font(PPFont.footnote)
