@@ -691,7 +691,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(tokensOf(timeSpan).has("tabular-nums")).toBe(true);
   });
 
-  it("#2084 桌面端不再使用绿色 text-safe 文字链接，普通链接保留克制下划线，向导标题聚焦保持 tabindex=-1 与键盘焦点环", async () => {
+  it("#2084 + #2550 桌面端不再使用绿色 text-safe 文字链接，普通链接保留克制下划线，向导非交互标题聚焦保持 tabindex=-1 且不挂焦点环", async () => {
     const dev = makeDevice("a", "客厅的手机");
     const evt = {
       id: "e1",
@@ -713,6 +713,22 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       expect(tokensOf(btn).has("text-safe")).toBe(false);
     }
 
+    const expectFocusedStepHeadingWithoutRing = () => {
+      const heading = document.activeElement;
+      expect(heading?.tagName).toBe("H2");
+      expect(heading?.getAttribute("tabindex")).toBe("-1");
+      const cls = tokensOf(heading);
+      expect(cls.has("outline-none")).toBe(true);
+      expect(cls.has("focus-visible:ring-2")).toBe(false);
+      expect(cls.has("focus-visible:ring-ring")).toBe(false);
+    };
+
+    const expectButtonHasFocusRing = (btn) => {
+      const cls = tokensOf(btn);
+      expect(cls.has("focus-visible:ring-2")).toBe(true);
+      expect(cls.has("focus-visible:ring-ring")).toBe(true);
+    };
+
     cleanup();
     invokeMock.mockImplementation(async (cmd) => (cmd === "power_hint" ? { kind: "never" } : null));
     render(Wizard, {
@@ -723,18 +739,24 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       },
     });
     await vi.advanceTimersByTimeAsync(0);
+    expectFocusedStepHeadingWithoutRing();
     const useDefaultLink = screen.getByRole("button", { name: /回到默认位置/ });
     expect(tokensOf(useDefaultLink).has("text-safe")).toBe(false);
     expect(tokensOf(useDefaultLink).has("underline")).toBe(true);
+    expectButtonHasFocusRing(useDefaultLink);
 
-    await fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    const macStep1Continue = screen.getByRole("button", { name: "继续" });
+    expectButtonHasFocusRing(macStep1Continue);
+    await fireEvent.click(macStep1Continue);
     await vi.advanceTimersByTimeAsync(0);
-    const macStep2Heading = document.activeElement;
-    expect(macStep2Heading?.tagName).toBe("H2");
-    expect(macStep2Heading?.getAttribute("tabindex")).toBe("-1");
-    expect(tokensOf(macStep2Heading).has("outline-none")).toBe(true);
-    expect(tokensOf(macStep2Heading).has("focus-visible:ring-2")).toBe(true);
-    expect(tokensOf(macStep2Heading).has("focus-visible:ring-ring")).toBe(true);
+    expectFocusedStepHeadingWithoutRing();
+
+    const macStep2Continue = screen.getByRole("button", { name: "继续" });
+    expectButtonHasFocusRing(macStep2Continue);
+    await fireEvent.click(macStep2Continue);
+    await vi.advanceTimersByTimeAsync(0);
+    expectFocusedStepHeadingWithoutRing();
+    expectButtonHasFocusRing(screen.getByRole("button", { name: "完成" }));
 
     cleanup();
     invokeMock.mockImplementation(async () => null);
@@ -746,18 +768,24 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       },
     });
     await vi.advanceTimersByTimeAsync(0);
+    expectFocusedStepHeadingWithoutRing();
     const winDefaultLink = screen.getByRole("button", { name: /回到默认位置/ });
     expect(tokensOf(winDefaultLink).has("text-safe")).toBe(false);
     expect(tokensOf(winDefaultLink).has("underline")).toBe(true);
+    expectButtonHasFocusRing(winDefaultLink);
 
-    await fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    const winStep1Continue = screen.getByRole("button", { name: "继续" });
+    expectButtonHasFocusRing(winStep1Continue);
+    await fireEvent.click(winStep1Continue);
     await vi.advanceTimersByTimeAsync(0);
-    const winStep2Heading = document.activeElement;
-    expect(winStep2Heading?.tagName).toBe("H2");
-    expect(winStep2Heading?.getAttribute("tabindex")).toBe("-1");
-    expect(tokensOf(winStep2Heading).has("outline-none")).toBe(true);
-    expect(tokensOf(winStep2Heading).has("focus-visible:ring-2")).toBe(true);
-    expect(tokensOf(winStep2Heading).has("focus-visible:ring-ring")).toBe(true);
+    expectFocusedStepHeadingWithoutRing();
+
+    const winStep2Continue = screen.getByRole("button", { name: "继续" });
+    expectButtonHasFocusRing(winStep2Continue);
+    await fireEvent.click(winStep2Continue);
+    await vi.advanceTimersByTimeAsync(0);
+    expectFocusedStepHeadingWithoutRing();
+    expectButtonHasFocusRing(screen.getByRole("button", { name: "完成" }));
   });
 
   it("#2092 总览点击指定设备行跳到设备页后精准滚动、聚焦并短暂高亮对应行", async () => {
