@@ -1780,6 +1780,66 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
     }
 
+    /// 进程即将终止（如用户在活跃传输期间上滑关闭 App）：
+    /// 必须全程同步执行（不经异步 `Task {}`），撤销未启动的 `pending` 请求、
+    /// 对 `active` 与全部 `launching` 会话更新中性暂停文案（绝不推到 100% 或伪造完成）
+    /// 并以 `success: true` 原子关闭租约与台账，避免系统在灵动岛残留黄色叹号；
+    /// 严禁调用 `engine.pause()`、写 `paused = true` 或篡改 `OrderStore`/`PickedQueue` 未完成项。
+    public func handleAppWillTerminate() {
+        let submittedId: String?
+        let deferredId: String?
+        let activeSession: ActiveSession?
+        let launchingSessions: [ActiveSession]
+        lock.lock()
+        if var p = pending {
+            switch p.state {
+            case .submitting, .cancelRequested:
+                p.state = .cancelRequested(.returnedToForeground, reason: "app_will_terminate")
+                pending = p
+                submittedId = nil
+                deferredId = p.identifier
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: .returnedToForeground)
+                releaseTrackedBatchLocked(identifier: p.identifier)
+                submittedId = p.identifier
+                deferredId = nil
+            }
+        } else {
+            submittedId = nil
+            deferredId = nil
+        }
+        activeSession = active
+        active = nil
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
+        lock.unlock()
+
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending on app will terminate (\(id) reason=app_will_terminate)")
+            notifyStateChange()
+        } else if let id = deferredId {
+            logger.log("continued task: deferred cancel until submit returns (\(id) reason=app_will_terminate)")
+        }
+        if let activeSession {
+            finishSessionForAppWillTerminate(activeSession, phaseLabel: "active")
+        }
+        for launchingSession in launchingSessions {
+            finishSessionForAppWillTerminate(launchingSession, phaseLabel: "launching")
+        }
+    }
+
+    private func finishSessionForAppWillTerminate(_ session: ActiveSession, phaseLabel: String) {
+        session.completion.complete(success: true, allowWhenExpired: true) { [formatCopy, logger] in
+            if let display = session.tracker.terminalDisplay(for: .pausedByUser) {
+                let copy = formatCopy(display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
+            logger.log("continued task: terminated \(phaseLabel) cleanly (\(session.identifier) reason=app_will_terminate ok=true)")
+        }
+    }
+
     private func makeDispositionLocked(
         for outcome: ContinuedBackupOutcome,
         pending: PendingRequest,

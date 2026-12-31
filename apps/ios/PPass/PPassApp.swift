@@ -285,14 +285,19 @@ final class FinishingTaskCoordinator {
 /// scenePhase 映射为执行窗口：前台可跑，退后台申请收尾时间，到期收回租约。
 @MainActor
 final class LiveLifecycle {
-    private let backend: LiveBackend
+    private let backend: LiveBackend?
     let finishingCoordinator: FinishingTaskCoordinator
+    private let onAppWillTerminateContinued: () -> Void
+    private let notificationCenter: NotificationCenter
+    private nonisolated(unsafe) var willTerminateObserver: NSObjectProtocol?
     /// 控制中心、权限弹窗等只会触发 .inactive → .active，不算回到前台，仅用于防重复前台补捞与心跳（不屏蔽防熄屏归约）。
     private var inForeground = false
 
-    init(backend: LiveBackend) {
-        self.backend = backend
-        self.finishingCoordinator = FinishingTaskCoordinator(
+    convenience init(
+        backend: LiveBackend,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        let finishing = FinishingTaskCoordinator(
             setFinishingTime: { backend.window.setFinishingTime($0) },
             hasContinuedTask: { backend.window.hasContinuedTask },
             onExpireFinishingTime: {
@@ -300,7 +305,12 @@ final class LiveLifecycle {
                 Task { await BackgroundRun.expireFinishingTime(engine: engine, window: window) }
             }
         )
-        let finishing = self.finishingCoordinator
+        self.init(
+            backend: backend,
+            finishingCoordinator: finishing,
+            onAppWillTerminateContinued: { backend.continuedBackup.handleAppWillTerminate() },
+            notificationCenter: notificationCenter
+        )
         backend.continuedBackup.setOnWindowOpened {
             let capturedGeneration = finishing.snapshotActiveGeneration()
             Task { @MainActor in
@@ -309,7 +319,41 @@ final class LiveLifecycle {
         }
     }
 
+    init(
+        backend: LiveBackend? = nil,
+        finishingCoordinator: FinishingTaskCoordinator,
+        onAppWillTerminateContinued: @escaping () -> Void,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        self.backend = backend
+        self.finishingCoordinator = finishingCoordinator
+        self.onAppWillTerminateContinued = onAppWillTerminateContinued
+        self.notificationCenter = notificationCenter
+        self.willTerminateObserver = notificationCenter.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleAppWillTerminate()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = willTerminateObserver {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    /// 进程即将终止（如活跃传输时被用户上滑关闭）：在主线程同步收口持续后台任务与短宽限期，不经异步 Task 延迟。
+    func handleAppWillTerminate() {
+        onAppWillTerminateContinued()
+        finishingCoordinator.end(expired: false)
+    }
+
     func scenePhase(_ phase: ScenePhase) {
+        guard let backend else { return }
         // 防熄屏归约必须覆盖全部场景切换（含 .inactive -> .active 弹框恢复与 .inactive 立即释放），绝不受 inForeground 早退拦截。
         backend.idleTimerCoordinator.handleScenePhase(phase)
         switch phase {
