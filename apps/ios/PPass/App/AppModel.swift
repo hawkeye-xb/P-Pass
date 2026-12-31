@@ -151,6 +151,9 @@ final class AppModel: ObservableObject {
     var nowMsProvider: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     var cleanupReviewDelayNs: UInt64 = UInt64(ReviewPromptPolicy.cleanupReviewDelayMs) * 1_000_000
     var cleanupReviewSleep: (@Sendable (UInt64) async throws -> Void)?
+    /// 关闭前一条紧急弹窗后等待 UIKit alert 退场动画（~250ms）再弹手选提醒，避免真机合并吞掉二次弹窗。
+    var pickedNoticePresentDelayNs: UInt64 = 300_000_000
+    var pickedNoticeSleep: (@Sendable (UInt64) async throws -> Void)?
     var cleanupReviewRequester: @MainActor () -> Void = {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
@@ -266,6 +269,7 @@ final class AppModel: ObservableObject {
     /// 若当前已有其他紧急提示框，暂不覆盖，等关闭或下次刷新时呈现。
     func presentPickedIncompleteNoticeIfNeeded() {
         guard notice == nil else { return }
+        guard pairing != .notPaired else { return }
         guard isForegroundActive() else { return }
         guard let summary = pickedBatch, summary.needsUserAlert else { return }
         let (title, body) = FailureNotifier.pickedIncompleteCopy(for: summary)
@@ -286,7 +290,16 @@ final class AppModel: ObservableObject {
 
     private func schedulePendingPickedNoticePresentation() {
         pendingPickedNoticeTask?.cancel()
+        let delayNs = pickedNoticePresentDelayNs
+        let sleepFn = pickedNoticeSleep ?? { ns in try await Task.sleep(nanoseconds: ns) }
         pendingPickedNoticeTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                do {
+                    try await sleepFn(delayNs)
+                } catch {
+                    return
+                }
+            }
             guard let self, !Task.isCancelled else { return }
             self.pendingPickedNoticeTask = nil
             self.presentPickedIncompleteNoticeIfNeeded()

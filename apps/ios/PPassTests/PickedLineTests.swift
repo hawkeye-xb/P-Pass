@@ -117,6 +117,7 @@ final class PickedLineTests: XCTestCase {
             entitlement: fake.entitlement
         )
         let app = AppModel(backend: backend, isForegroundActive: { foregroundActive })
+        app.pickedNoticePresentDelayNs = 0
         return (app, engine)
     }
 
@@ -387,6 +388,152 @@ final class PickedLineTests: XCTestCase {
         )
         XCTAssertEqual(engine.dismissCallCount, 1)
         XCTAssertEqual(queue.summary()?.noticeDismissed, true)
+    }
+
+    func test_root_view_binding_precaptures_notice_id_and_never_dismisses_newer_picked_alert() async throws {
+        L.apply(.en)
+        defer { L.reset() }
+
+        let dir = try makeTempDir()
+        let first = PickedQueue(directory: dir)
+        first.addBatch([
+            (fileName: "cut1.mov", mimeType: "video/quicktime", payload: DummyPayload()),
+        ])
+        let relaunched = PickedQueue(directory: dir)
+        let center = StubNotificationCenter(auth: .denied)
+        let (app, _) = makeApp(queue: relaunched, center: center, foregroundActive: false)
+
+        // notice == nil 时构建的 Binding 触发 set(false) 不得穿透清除后续弹窗
+        let nilBinding = RootView.noticePresentedBinding(for: app)
+
+        let urgent = UserNotice(message: L.s("setting_save_failed"))
+        app.notice = urgent
+        let staleUrgentBinding = RootView.noticePresentedBinding(for: app)
+        app.isForegroundActive = { true }
+        app.sceneBecameActive()
+        XCTAssertEqual(app.notice, urgent)
+
+        // 关闭紧急弹窗，进入下一主线程 turn 切为 .pickedIncomplete
+        app.dismissNotice(id: urgent.id)
+        await app.waitForPendingPickedNoticePresentation()
+        let pickedAlert = try XCTUnwrap(app.notice)
+        XCTAssertEqual(pickedAlert.kind, .pickedIncomplete)
+
+        // 迟到的旧弹窗 Binding set(false) 与 nil Binding set(false) 绝不得清除新 .pickedIncomplete
+        staleUrgentBinding.wrappedValue = false
+        nilBinding.wrappedValue = false
+        XCTAssertEqual(app.notice, pickedAlert, "预捕获旧 ID 的 Binding 迟到触发 set(false) 不得清除新的手选弹窗")
+        XCTAssertEqual(relaunched.summary()?.noticeDismissed, false)
+
+        // 针对新 .pickedIncomplete 构建的 Binding 关闭后才永久清除
+        let activePickedBinding = RootView.noticePresentedBinding(for: app)
+        activePickedBinding.wrappedValue = false
+        XCTAssertNil(app.notice)
+        XCTAssertEqual(relaunched.summary()?.noticeDismissed, true)
+    }
+
+    private final class CancelableWaitGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var cancelled = false
+        private var recordedDelayNs: UInt64?
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var enteredWaiter: CheckedContinuation<Void, Never>?
+
+        var wasCancelled: Bool { lock.withLock { cancelled } }
+        var delayNs: UInt64? { lock.withLock { recordedDelayNs } }
+
+        func waitForEntry() async {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if entered {
+                    lock.unlock()
+                    c.resume()
+                    return
+                }
+                enteredWaiter = c
+                lock.unlock()
+            }
+        }
+
+        func sleep(_ ns: UInt64) async throws {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                    lock.lock()
+                    entered = true
+                    recordedDelayNs = ns
+                    let waiter = enteredWaiter
+                    enteredWaiter = nil
+                    if Task.isCancelled {
+                        cancelled = true
+                        lock.unlock()
+                        waiter?.resume()
+                        c.resume(throwing: CancellationError())
+                        return
+                    }
+                    continuation = c
+                    lock.unlock()
+                    waiter?.resume()
+                }
+            } onCancel: {
+                lock.lock()
+                cancelled = true
+                let c = continuation
+                continuation = nil
+                lock.unlock()
+                c?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    func test_pending_picked_notice_delay_is_cancelled_by_dismiss_disconnect_and_start_over() async throws {
+        L.apply(.en)
+        defer { L.reset() }
+
+        let scenarios: [(String, @MainActor (AppModel) async -> Void)] = [
+            ("dismissPickedNotice", { app in app.dismissPickedNotice() }),
+            ("disconnect", { app in await app.disconnect() }),
+            ("startOver", { app in app.startOver() }),
+        ]
+
+        for (label, cancelAction) in scenarios {
+            let dir = try makeTempDir()
+            let first = PickedQueue(directory: dir)
+            first.addBatch([(fileName: "pending.mov", mimeType: "video/quicktime", payload: DummyPayload())])
+            let relaunched = PickedQueue(directory: dir)
+            let center = StubNotificationCenter(auth: .denied)
+            let fake = FakeBackend.make(.allSafe)
+            let engine = PickedStubEngine(queue: relaunched, center: center)
+            let backend = Backend(
+                isDemo: true,
+                timeline: fake.timeline,
+                live: fake.live,
+                media: fake.media,
+                pairing: fake.pairing,
+                engine: engine,
+                entitlement: fake.entitlement
+            )
+            let app = AppModel(backend: backend, isForegroundActive: { false })
+            XCTAssertEqual(app.pickedNoticePresentDelayNs, 300_000_000, "生产默认延迟应为 300ms")
+
+            let gate = CancelableWaitGate()
+            app.pickedNoticeSleep = { ns in try await gate.sleep(ns) }
+
+            let urgent = UserNotice(message: L.s("setting_save_failed"))
+            app.notice = urgent
+            app.isForegroundActive = { true }
+            app.sceneBecameActive()
+            app.dismissNotice(id: urgent.id)
+
+            await gate.waitForEntry()
+            XCTAssertEqual(gate.delayNs, 300_000_000, "\(label): 应传入 300ms 延迟")
+            XCTAssertNil(app.notice, "\(label): 延迟等待期间不应提前弹出")
+
+            await cancelAction(app)
+            await app.waitForPendingPickedNoticePresentation()
+            XCTAssertTrue(gate.wasCancelled, "\(label): 应取消挂起的手选弹窗延迟任务")
+            XCTAssertNil(app.notice, "\(label): 取消后绝不得再弹出手选提醒")
+        }
     }
 
     func test_picked_incomplete_copy_covers_all_four_languages_and_fallback() {

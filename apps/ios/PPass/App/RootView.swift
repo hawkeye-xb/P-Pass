@@ -58,19 +58,26 @@ struct RootView: View {
         .ppToast($app.buyoutToast)
         .alert(
             app.notice?.title ?? L.s("notice_title"),
-            isPresented: Binding(
-                get: { app.notice != nil },
-                set: { presented in
-                    if !presented {
-                        app.dismissNotice(id: app.notice?.id)
-                    }
-                }
-            )
+            isPresented: Self.noticePresentedBinding(for: app)
         ) {
             Button(L.s("ok_got_it")) {}
         } message: { Text(app.notice?.message ?? "") }
         .environment(\.locale, app.effectiveLocale)
         .id(app.language)
+    }
+
+    /// 预捕获当前正在展示的弹窗 ID，避免迟到的 `set(false)` 误读并清除已切换的新弹窗。
+    @MainActor
+    static func noticePresentedBinding(for app: AppModel) -> Binding<Bool> {
+        let presentedNoticeID = app.notice?.id
+        return Binding(
+            get: { app.notice != nil },
+            set: { presented in
+                if !presented, let presentedNoticeID {
+                    app.dismissNotice(id: presentedNoticeID)
+                }
+            }
+        )
     }
 
     private func applyLaunchRoute() {
