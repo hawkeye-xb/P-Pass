@@ -525,7 +525,8 @@ final class HeroCardTests: XCTestCase {
         let expectedDetail = L.f("state_sending_detail", TransferText.bytes(4_000_000, 12_000_000)!, 1, 2)
         XCTAssertTrue(pickedProbe.texts.values.contains(expectedDetail),
                       "progressRow 第 2 行应直接展示手选批次真实序号「\(expectedDetail)」，实际：\(pickedProbe.texts.values)")
-        XCTAssertFalse(pickedProbe.texts.values.contains { $0.contains("正在传") },
+        let forbiddenPickedLine = L.f("picked_progress", 1, 2)
+        XCTAssertFalse(pickedProbe.texts.values.contains { $0.contains(forbiddenPickedLine) || $0.contains("正在传") },
                        "不得在 progressRow 下方再叠一层重复 pickedStatus")
     }
 }

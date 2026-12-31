@@ -527,7 +527,15 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         )
-        L.apply(.zh)
+        let suiteName = "IdleTimerAndLifecycleTests.copy.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let languageStore = AppLanguageStore(userDefaults: defaults)
+        languageStore.save(.zh)
+        L.apply(.zh, defaults: defaults)
 
         func hostHeroAndRenderPNG(banner: ContinuedBackupBannerState) throws -> (AppModel, StubBannerEngine, Data) {
             let fake = FakeBackend.make(.allSafe)
@@ -546,7 +554,7 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
             )
             let engine = StubBannerEngine(facts: facts, bannerState: banner)
             let backend = Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine)
-            let app = AppModel(backend: backend)
+            let app = AppModel(backend: backend, languageStore: languageStore)
 
             let host = UIHostingController(rootView: List { HeroCard().environmentObject(app) }.ppList().ppCardSpacing())
             let window = UIWindow(windowScene: scene)
@@ -607,7 +615,10 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         )
         refusedEngine.heroRequestResult = false
         let fakeRefused = FakeBackend.make(.allSafe)
-        let refusedApp = AppModel(backend: Backend(isDemo: true, timeline: fakeRefused.timeline, live: fakeRefused.live, media: fakeRefused.media, pairing: fakeRefused.pairing, engine: refusedEngine))
+        let refusedApp = AppModel(
+            backend: Backend(isDemo: true, timeline: fakeRefused.timeline, live: fakeRefused.live, media: fakeRefused.media, pairing: fakeRefused.pairing, engine: refusedEngine),
+            languageStore: languageStore
+        )
         refusedApp.requestContinuedBackupFromHero()
         await refusedApp.waitForPendingCommands()
         XCTAssertEqual(refusedApp.continuedBackupBanner, .refused)
@@ -632,9 +643,17 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         )
-        L.apply(.zh)
+        let suiteName = "IdleTimerAndLifecycleTests.strip.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let languageStore = AppLanguageStore(userDefaults: defaults)
 
-        func measureHero(banner: ContinuedBackupBannerState, sizeCategory: ContentSizeCategory) throws -> (cellHeight: CGFloat, stripHeight: CGFloat?) {
+        func measureHero(banner: ContinuedBackupBannerState, language: AppLanguage, sizeCategory: ContentSizeCategory) throws -> (cellHeight: CGFloat, stripHeight: CGFloat?) {
+            languageStore.save(language)
+            L.apply(language, defaults: defaults)
             var measured: [String: CGRect] = [:]
             let token = NotificationCenter.default.addObserver(
                 forName: Notification.Name("PPassHeroLayoutMeasured"),
@@ -662,7 +681,10 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
                 inScopeTotal: 70
             )
             let engine = StubBannerEngine(facts: facts, bannerState: banner)
-            let app = AppModel(backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine))
+            let app = AppModel(
+                backend: Backend(isDemo: true, timeline: fake.timeline, live: fake.live, media: fake.media, pairing: fake.pairing, engine: engine),
+                languageStore: languageStore
+            )
             let host = UIHostingController(
                 rootView: List { HeroCard().environmentObject(app) }
                     .ppList()
@@ -687,10 +709,10 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
             return (cell.frame.height, measured["hero_continued_strip"]?.height)
         }
 
-        let hidden = try measureHero(banner: .hidden, sizeCategory: .large)
-        let granted = try measureHero(banner: .granted, sizeCategory: .large)
-        let prompt = try measureHero(banner: .prompt, sizeCategory: .large)
-        let refused = try measureHero(banner: .refused, sizeCategory: .large)
+        let hidden = try measureHero(banner: .hidden, language: .zh, sizeCategory: .large)
+        let granted = try measureHero(banner: .granted, language: .zh, sizeCategory: .large)
+        let prompt = try measureHero(banner: .prompt, language: .zh, sizeCategory: .large)
+        let refused = try measureHero(banner: .refused, language: .zh, sizeCategory: .large)
 
         XCTAssertNil(hidden.stripHeight)
         XCTAssertNil(granted.stripHeight, ".granted 不得在 HeroCard 底部额外渲染附加行")
@@ -701,8 +723,16 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertLessThan(promptH, 26.0, "去框后单行提示高度应瘦身至 < 26pt（实际=\(promptH)）")
         XCTAssertEqual(promptH, refusedH, accuracy: 2.0, ".prompt 与 .refused 应保持一致的单行高度（prompt=\(promptH), refused=\(refusedH)）")
 
-        let prompt15x = try XCTUnwrap(try measureHero(banner: .prompt, sizeCategory: .accessibilityMedium).stripHeight)
+        let prompt15x = try XCTUnwrap(try measureHero(banner: .prompt, language: .zh, sizeCategory: .accessibilityMedium).stripHeight)
         XCTAssertGreaterThan(prompt15x, promptH + 6.0, "1.5× 动态字号下应自然换行撑高防重叠/裁切（1.0x=\(promptH), 1.5x=\(prompt15x)）")
+
+        // 英文模拟器环境复验：.granted 同样 0pt 跳动，且 .prompt 在 1.5× 下自然撑高不裁切
+        let hiddenEn = try measureHero(banner: .hidden, language: .en, sizeCategory: .large)
+        let grantedEn = try measureHero(banner: .granted, language: .en, sizeCategory: .large)
+        let promptEn = try XCTUnwrap(try measureHero(banner: .prompt, language: .en, sizeCategory: .large).stripHeight)
+        let promptEn15x = try XCTUnwrap(try measureHero(banner: .prompt, language: .en, sizeCategory: .accessibilityMedium).stripHeight)
+        XCTAssertEqual(grantedEn.cellHeight, hiddenEn.cellHeight, accuracy: 1.0)
+        XCTAssertGreaterThan(promptEn15x, promptEn + 6.0)
 
         // ContinuedBackupCycleTracker 活跃轮次合并触发保活验证
         let tracker = ContinuedBackupCycleTracker()

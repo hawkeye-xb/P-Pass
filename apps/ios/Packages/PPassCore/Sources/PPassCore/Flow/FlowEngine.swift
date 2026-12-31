@@ -411,11 +411,11 @@ public actor FlowEngine {
         publish()
     }
 
-    private func setPending(_ n: Int) {
+    private func setPending(_ n: Int, publishNow: Bool = true) {
         pending = max(0, n)
         pendingKnown = true
         syncBacklog()
-        publish()
+        if publishNow { publish() }
     }
 
     private func syncBacklog() {
@@ -2162,6 +2162,7 @@ public actor FlowEngine {
                 if !isPicked {
                     log("order \(request.orderId): item failure (\(reason)); retrying once")
                 }
+                clearCurrentForRetry()
                 continue
             case let .pathFailure(reason)
                 where reason != "pairing_changed" && pathRetries < Self.pathFailureRetryDelaysMs.count:
@@ -2174,6 +2175,7 @@ public actor FlowEngine {
                 let backoffMs = Self.pathFailureRetryDelaysMs[pathRetries]
                 pathRetries += 1
                 log("flow path_failure retry: orderId=\(request.orderId) attempt=\(pathRetries)/\(Self.pathFailureRetryDelaysMs.count) reason=\(reason) backoffMs=\(backoffMs)")
+                clearCurrentForRetry()
                 try await sleep(backoffMs)
                 try Task.checkCancellation()
                 switch retryDecision(round: round, requestPairingId: request.pairingId, isPicked: isPicked) {
@@ -2186,6 +2188,13 @@ public actor FlowEngine {
                 return .outcome(outcome)
             }
         }
+    }
+
+    private func clearCurrentForRetry() {
+        guard status.current != nil else { return }
+        var next = status
+        next.current = nil
+        setStatus(next)
     }
 
     private var attemptGeneration: UInt64 = 0
@@ -2267,9 +2276,9 @@ public actor FlowEngine {
         bump()
     }
 
-    /// 这张照片有了结局、离开待办。
+    /// 这张照片有了结局、离开待办；不在项间额外发一帧（下一张 beginFetch 或整轮 settle 会原子发布最新计数，避免旧 current 与新序号错配）。
     private func onSettled() {
-        setPending(pending - 1)
+        setPending(pending - 1, publishNow: false)
     }
 
     // MARK: 对账补传：桌面缺失
