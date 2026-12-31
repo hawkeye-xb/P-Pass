@@ -47,27 +47,121 @@ public struct PickedItem: Sendable {
 
 /// 一批手选的汇总：结果句、进度行、「被杀后提示」都读它。
 public struct PickedBatchSummary: Codable, Equatable, Sendable {
+    public static let maxSampleFileNames = 3
+    public static let maxSampleFileNameLength = 40
+
     public var total: Int
     public var delivered: Int
     public var alreadyThere: Int
     public var failed: Int
     /// 进程被杀时这一批还没传完：下次打开读到的。
     public var interrupted: Bool
+    /// 未完成/失败项的脱敏短文件名摘要（仅元数据字符串，最多 3 个，严守 1x 占盘红线）。
+    public var incompleteFileNames: [String]
+    /// 本批失败结果是否已通过系统本地通知送达。
+    public var notifiedBySystem: Bool
+    /// 用户是否已确认并永久关闭本批未完成/失败提示。
+    public var noticeDismissed: Bool
 
-    public init(total: Int, delivered: Int, alreadyThere: Int, failed: Int, interrupted: Bool) {
+    public init(
+        total: Int,
+        delivered: Int,
+        alreadyThere: Int,
+        failed: Int,
+        interrupted: Bool,
+        incompleteFileNames: [String] = [],
+        notifiedBySystem: Bool = false,
+        noticeDismissed: Bool = false
+    ) {
         self.total = total
         self.delivered = delivered
         self.alreadyThere = alreadyThere
         self.failed = failed
         self.interrupted = interrupted
+        self.incompleteFileNames = Self.mergedSampleFileNames(existing: [], additional: incompleteFileNames)
+        self.notifiedBySystem = notifiedBySystem
+        self.noticeDismissed = noticeDismissed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case total, delivered, alreadyThere, failed, interrupted
+        case incompleteFileNames, notifiedBySystem, noticeDismissed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        total = try c.decode(Int.self, forKey: .total)
+        delivered = try c.decode(Int.self, forKey: .delivered)
+        alreadyThere = try c.decode(Int.self, forKey: .alreadyThere)
+        failed = try c.decode(Int.self, forKey: .failed)
+        interrupted = try c.decode(Bool.self, forKey: .interrupted)
+        let rawNames = try c.decodeIfPresent([String].self, forKey: .incompleteFileNames) ?? []
+        incompleteFileNames = Self.mergedSampleFileNames(existing: [], additional: rawNames)
+        notifiedBySystem = try c.decodeIfPresent(Bool.self, forKey: .notifiedBySystem) ?? false
+        noticeDismissed = try c.decodeIfPresent(Bool.self, forKey: .noticeDismissed) ?? false
     }
 
     public var settled: Int { delivered + alreadyThere + failed }
+    /// 本批全部条目是否均已结项。
+    public var isSettled: Bool { total > 0 && open == 0 }
     /// 持久确认成功数（仅 delivered + alreadyThere，绝不含 failed）。
     public var confirmedCount: Int { delivered + alreadyThere }
     public var open: Int { max(0, total - settled) }
     /// 「没传完」：被杀后提示里的张数 = 没送达的（含已记失败的）。
     public var notReached: Int { total - delivered - alreadyThere }
+    /// 本批需要向用户交代的未完成/失败张数。
+    public var incompleteCount: Int { interrupted ? notReached : failed }
+    /// 是否存在需要向用户交代的未完成/失败结果。
+    public var hasIncompleteNotice: Bool {
+        (interrupted && notReached > 0) || (isSettled && failed > 0)
+    }
+    /// 未发系统通知且未被用户关闭时，需在前台弹出一次性原生提示框。
+    public var needsUserAlert: Bool {
+        hasIncompleteNotice && !noticeDismissed && !notifiedBySystem
+    }
+
+    /// 将原始文件名脱敏为短展示名：剥离目录路径、剔除 PHAsset localIdentifier 与裸 UUID、截断过长文件名；无可用信息返回 nil。
+    public static func sanitizeFileName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // PHAsset.localIdentifier 典型形态为 "<UUID>/L0/001"，不把内部标识暴露给用户。
+        if trimmed.range(of: "/L0/", options: .caseInsensitive) != nil {
+            return nil
+        }
+        let segments = trimmed.split { $0 == "/" || $0 == "\\" }
+        guard let lastSegment = segments.last else { return nil }
+        let cleaned = String(lastSegment)
+            .components(separatedBy: .controlCharacters)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else { return nil }
+        if UUID(uuidString: cleaned) != nil {
+            return nil
+        }
+        guard cleaned.count > maxSampleFileNameLength else { return cleaned }
+        let ns = cleaned as NSString
+        let ext = ns.pathExtension
+        if !ext.isEmpty, ext.count <= 8, cleaned.count > ext.count + 2 {
+            let suffix = "." + ext
+            let stemBudget = max(1, maxSampleFileNameLength - suffix.count - 1)
+            let stem = ns.deletingPathExtension
+            return String(stem.prefix(stemBudget)) + "…" + suffix
+        }
+        return String(cleaned.prefix(max(1, maxSampleFileNameLength - 1))) + "…"
+    }
+
+    /// 合并脱敏短文件名摘要：按原序去重，最多保留 `maxSampleFileNames`（3）个。
+    public static func mergedSampleFileNames(existing: [String], additional: [String]) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(maxSampleFileNames)
+        var seen = Set<String>()
+        for raw in existing + additional {
+            guard result.count < maxSampleFileNames else { break }
+            guard let clean = sanitizeFileName(raw), seen.insert(clean).inserted else { continue }
+            result.append(clean)
+        }
+        return result
+    }
 }
 
 /// 手选入队时原子捕获的批次回执（含入队前既有失败基线，防首项快失败在请求提交前被吞掉）。
@@ -154,6 +248,8 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     private struct Ledger: Codable {
         var nextId: Int64
         var batch: PickedBatchSummary?
+        /// 当前进程仍在排队/传输中的少量脱敏短文件名预览（<= 3 个），供进程被杀重启后生成中断摘要。
+        var openFileNames: [String]?
     }
 
     private struct Entry {
@@ -172,15 +268,28 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     private var retainedBatchCounts: [UInt64: Int] = [:]
     private static let maxUnretainedBatchSummaries = 16
     private var changed: (@Sendable () -> Void)?
+    private var onBatchSettled: (@Sendable (UInt64, PickedBatchSummary) -> Void)?
 
     public init(directory: URL, logger: CoreLogger = NoopLogger()) {
         url = directory.appendingPathComponent(Self.fileName)
         self.logger = logger
-        var loaded = JSONFile.read(Ledger.self, url, logger: logger) ?? Ledger(nextId: 1, batch: nil)
-        // 新进程：上一进程没传完的批次只剩汇总（句柄随进程没了）——标成被打断。
+        var loaded = JSONFile.read(Ledger.self, url, logger: logger) ?? Ledger(nextId: 1, batch: nil, openFileNames: nil)
+        // 新进程：上一进程没传完的批次只剩汇总（句柄随进程没了）——标成被打断并合并未传完文件名摘要。
         if var batch = loaded.batch, batch.open > 0 {
+            let merged = PickedBatchSummary.mergedSampleFileNames(
+                existing: batch.incompleteFileNames,
+                additional: loaded.openFileNames ?? []
+            )
+            let needsWrite = !batch.interrupted || batch.incompleteFileNames != merged || loaded.openFileNames != nil
             batch.interrupted = true
+            batch.incompleteFileNames = merged
+            loaded.openFileNames = nil
             loaded.batch = batch
+            if needsWrite {
+                try? JSONFile.write(loaded, url)
+            }
+        } else if loaded.openFileNames != nil {
+            loaded.openFileNames = nil
             try? JSONFile.write(loaded, url)
         }
         ledger = loaded
@@ -189,6 +298,11 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     /// 汇总有变化时通知（UI 刷新）。
     public func setOnChange(_ handler: @escaping @Sendable () -> Void) {
         lock.lock(); changed = handler; lock.unlock()
+    }
+
+    /// 一批手选全部结项且含失败项时通知（供 App 侧在后台按授权状态决定是否发本地通知）。
+    public func setOnBatchSettled(_ handler: @escaping @Sendable (UInt64, PickedBatchSummary) -> Void) {
+        lock.lock(); onBatchSettled = handler; lock.unlock()
     }
 
     /// 有未结束项时按顺序追加；全部结束后才开始新的一批。系统文件句柄可声明不受相册的 100 张限制。
@@ -244,6 +358,8 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         if appending, var batch = ledger.batch {
             batch.total += taken.count
             batch.interrupted = false
+            batch.notifiedBySystem = false
+            batch.noticeDismissed = false
             ledger.batch = batch
             updatedBatch = batch
         } else {
@@ -251,6 +367,8 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
             ledger.batch = fresh
             updatedBatch = fresh
         }
+        let openNames = Self.sampleOpenFileNames(from: entries)
+        ledger.openFileNames = openNames.isEmpty ? nil : openNames
         recordBatchSummaryLocked(updatedBatch, for: assignedGeneration)
         persistLocked()
         let notify = changed
@@ -364,17 +482,76 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         guard let i = entries.firstIndex(where: { $0.item.id == id }) else { lock.unlock(); return }
         let was = entries[i].state
         entries[i].state = state
+        var settledCallback: ((UInt64, PickedBatchSummary) -> Void)?
+        var settledGeneration: UInt64 = 0
+        var settledSummary: PickedBatchSummary?
         if was != state, var batch = ledger.batch {
+            let wasOpen = batch.open > 0
             switch state {
             case .delivered: batch.delivered += 1
             case .alreadyThere: batch.alreadyThere += 1
-            case .failed: batch.failed += 1
+            case .failed:
+                batch.failed += 1
+                batch.incompleteFileNames = PickedBatchSummary.mergedSampleFileNames(
+                    existing: batch.incompleteFileNames,
+                    additional: [entries[i].item.fileName]
+                )
             case .open, .transferring: break
+            }
+            if state != .transferring && state != .open {
+                let openNames = Self.sampleOpenFileNames(from: entries)
+                ledger.openFileNames = openNames.isEmpty ? nil : openNames
             }
             ledger.batch = batch
             recordBatchSummaryLocked(batch, for: batchGeneration)
             if state != .transferring && state != .open { persistLocked() }
+            if wasOpen && batch.open == 0 && batch.failed > 0 && !batch.interrupted {
+                settledCallback = onBatchSettled
+                settledGeneration = batchGeneration
+                settledSummary = batch
+            }
         }
+        let notify = changed
+        lock.unlock()
+        notify?()
+        if let settledCallback, let settledSummary {
+            settledCallback(settledGeneration, settledSummary)
+        }
+    }
+
+    /// 标记当前批次已通过系统本地通知送达，原子落盘到 `picked_batch.json`。
+    @discardableResult
+    public func markNotifiedBySystem(ifBatchGeneration expectedGeneration: UInt64? = nil) -> Bool {
+        lock.lock()
+        if let expectedGeneration, expectedGeneration != batchGeneration {
+            lock.unlock()
+            return false
+        }
+        guard var batch = ledger.batch, !batch.notifiedBySystem, !batch.noticeDismissed else {
+            lock.unlock()
+            return false
+        }
+        batch.notifiedBySystem = true
+        ledger.batch = batch
+        recordBatchSummaryLocked(batch, for: batchGeneration)
+        persistLocked()
+        let notify = changed
+        lock.unlock()
+        notify?()
+        return true
+    }
+
+    /// 永久关闭当前批次的未完成/失败提示，原子落盘到 `picked_batch.json`。
+    public func dismissNotice() {
+        lock.lock()
+        guard var batch = ledger.batch, !batch.noticeDismissed else {
+            lock.unlock()
+            return
+        }
+        batch.noticeDismissed = true
+        ledger.batch = batch
+        recordBatchSummaryLocked(batch, for: batchGeneration)
+        persistLocked()
         let notify = changed
         lock.unlock()
         notify?()
@@ -385,6 +562,7 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         lock.lock()
         entries = []
         ledger.batch = nil
+        ledger.openFileNames = nil
         batchGeneration &+= 1
         if batchGeneration == 0 { batchGeneration = 1 }
         batchSummaries = batchSummaries.filter { (retainedBatchCounts[$0.key] ?? 0) > 0 }
@@ -394,6 +572,19 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         let notify = changed
         lock.unlock()
         notify?()
+    }
+
+    private static func sampleOpenFileNames(from entries: [Entry]) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(PickedBatchSummary.maxSampleFileNames)
+        var seen = Set<String>()
+        for entry in entries where entry.state == .open || entry.state == .transferring {
+            guard result.count < PickedBatchSummary.maxSampleFileNames else { break }
+            guard let clean = PickedBatchSummary.sanitizeFileName(entry.item.fileName),
+                  seen.insert(clean).inserted else { continue }
+            result.append(clean)
+        }
+        return result
     }
 
     private func recordBatchSummaryLocked(_ summary: PickedBatchSummary, for generation: UInt64) {

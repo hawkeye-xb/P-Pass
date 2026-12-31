@@ -573,6 +573,8 @@ protocol BackupEngine: AnyObject {
     /// 有限访问下按手选链路传一次允许的照片，返回实际登记张数。
     func sendAllowedPhotos() async -> Int
     func pickedSummary() -> PickedBatchSummary?
+    /// 永久关闭当前手选批次未完成/失败提示并清除对应系统通知。
+    func dismissPickedNotice()
     /// 返回实际登记张数（0 表示未登记，决定页据此判断决定是否完成）。
     @discardableResult
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int
@@ -624,6 +626,7 @@ extension BackupEngine {
     func continuedBackupBanner() -> ContinuedBackupBannerState { .hidden }
     @discardableResult
     func requestContinuedBackupForCurrentRound() async -> Bool { false }
+    func dismissPickedNotice() {}
 }
 
 /// 素材文件夹投影：不携带安全作用域书签数据。

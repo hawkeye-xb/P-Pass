@@ -56,7 +56,15 @@
 "a11y_thumb_video" = "動画";
 "a11y_thumb_photo" = "写真";
 
-"picked_interrupted" = "前回選んだ %1$ld 件のうち %2$ld 件が送信できませんでした。もう一度選び直してください。";
+"picked_incomplete_failed_title" = "手動送信が一部完了しませんでした";
+"picked_incomplete_interrupted_title" = "前回の手動送信が中断されました";
+"picked_incomplete_name_separator" = "、";
+"picked_incomplete_failed_body_count" = "%1$ld 件をパソコンへ送信できませんでした。もう一度選び直してください。";
+"picked_incomplete_failed_body_names" = "%1$ld 件をパソコンへ送信できませんでした（%2$@）。もう一度選び直してください。";
+"picked_incomplete_failed_body_names_more" = "%1$ld 件をパソコンへ送信できませんでした（%2$@ ほか %3$ld 件）。もう一度選び直してください。";
+"picked_incomplete_interrupted_body_count" = "前回選んだ %1$ld 件のうち %2$ld 件が送信できませんでした。もう一度選び直してください。";
+"picked_incomplete_interrupted_body_names" = "前回選んだ %1$ld 件のうち %2$ld 件が送信できませんでした（%3$@）。もう一度選び直してください。";
+"picked_incomplete_interrupted_body_names_more" = "前回選んだ %1$ld 件のうち %2$ld 件が送信できませんでした（%3$@ ほか %4$ld 件）。もう一度選び直してください。";
 
 "more_label" = "その他";
 

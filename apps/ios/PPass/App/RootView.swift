@@ -56,8 +56,11 @@ struct RootView: View {
             BuyoutSummaryView(trigger: presentation.trigger, showsCloseButton: true)
         }
         .ppToast($app.buyoutToast)
-        .alert(L.s("notice_title"), isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) {
-            Button(L.s("ok_got_it")) {}
+        .alert(
+            app.notice?.title ?? L.s("notice_title"),
+            isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.dismissNotice() } })
+        ) {
+            Button(L.s("ok_got_it")) { app.dismissNotice() }
         } message: { Text(app.notice?.message ?? "") }
         .environment(\.locale, app.effectiveLocale)
         .id(app.language)

@@ -2,36 +2,362 @@ import PPassCore
 import XCTest
 @testable import PPass
 
-/// 「挑几张传」行的进度 / 结果句与被杀后的提示（数字按实际）。文案在 Localizable / IOS.strings。
+/// #2555：手选传输首页行只保留进行中进度；失败/中断改由后台本地通知 + 前台一次性弹窗交代并可永久清除。
+@MainActor
 final class PickedLineTests: XCTestCase {
-    private func batch(total: Int, delivered: Int = 0, existing: Int = 0, failed: Int = 0, interrupted: Bool = false) -> PickedBatchSummary {
-        PickedBatchSummary(total: total, delivered: delivered, alreadyThere: existing, failed: failed, interrupted: interrupted)
+    private struct DummyPayload: PickedPayload {}
+
+    private final class StubNotificationCenter: LocalNotificationCenterPort, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _auth: NotificationAuthorization
+        private var _added: [LocalNotificationPayload] = []
+        private var _removed: [[String]] = []
+
+        init(auth: NotificationAuthorization) {
+            _auth = auth
+        }
+
+        var added: [LocalNotificationPayload] { lock.withLock { _added } }
+        var removed: [[String]] { lock.withLock { _removed } }
+
+        func authorizationStatus() async -> NotificationAuthorization {
+            lock.withLock { _auth }
+        }
+
+        func add(_ payload: LocalNotificationPayload, completion: @escaping @Sendable (Error?) -> Void) {
+            lock.withLock { _added.append(payload) }
+            completion(nil)
+        }
+
+        func removeDeliveredAndPending(identifiers: [String]) {
+            lock.withLock { _removed.append(identifiers) }
+        }
     }
+
+    private final class PickedStubEngine: BackupEngine {
+        let queue: PickedQueue
+        let center: StubNotificationCenter
+        var dismissCallCount = 0
+
+        init(queue: PickedQueue, center: StubNotificationCenter) {
+            self.queue = queue
+            self.center = center
+        }
+
+        func facts() -> FlowFacts { FlowFacts() }
+        func observe(_ onChange: @escaping () -> Void) {}
+        func pauseOrResume() async {}
+        func wake() async {}
+        func autoRule() -> Bool { true }
+        func setAutoRule(_ on: Bool) throws {}
+        func sendAllowedPhotos() async -> Int { 0 }
+        func pickedSummary() -> PickedBatchSummary? { queue.summary() }
+        func dismissPickedNotice() {
+            dismissCallCount += 1
+            queue.dismissNotice()
+            center.removeDeliveredAndPending(identifiers: [FailureNotifier.pickedIncompleteIdentifier])
+        }
+        func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int {
+            let added = queue.addBatch(items)
+            if added > 0 {
+                center.removeDeliveredAndPending(identifiers: [FailureNotifier.pickedIncompleteIdentifier])
+            }
+            return added
+        }
+        func retryFailed() async throws {}
+        func remainingSnapshot() async throws -> RemainingSnapshot { throw FakeBackendError.demoHasNoLedger }
+        func cancelRemaining(_ snapshot: RemainingSnapshot) async throws -> Int? { nil }
+        func restoreSkipped() async throws {}
+        func acknowledgeMissingSource() {}
+        func notifyOnFailure() -> Bool { true }
+        func setNotifyOnFailure(_ on: Bool) throws {}
+        func notificationAuthorization() async -> NotificationAuthorization { await center.authorizationStatus() }
+        func requestNotificationAuthorization() async -> NotificationAuthorization {
+            XCTFail("绝不允许在手选失败路径主动请求系统通知授权")
+            return .notDetermined
+        }
+        @MainActor func openNotificationSettings() {}
+        func onboardedCurrent() -> Bool { true }
+        func finishOnboarding() throws {}
+        func wifiOnly() -> Bool { true }
+        func setWifiOnly(_ on: Bool) throws {}
+        func autoBackup() -> Bool { true }
+        func setAutoBackup(_ on: Bool) throws {}
+        func backgroundCardDismissed() -> Bool { false }
+        func dismissBackgroundCard() throws {}
+        func pendingFullPhotoAccess() -> Bool { false }
+        func setPendingFullPhotoAccess(_ pending: Bool) throws {}
+        func backgroundRefresh() -> BackgroundRefreshAvailability { .available }
+        func folderSourceCount() -> Int { 0 }
+        func folderSources() async -> [FolderSourceInfo] { [] }
+        func addFolderSource(at url: URL, displayName: String) async throws {}
+        func reauthorizeFolderSource(id: String, at url: URL) async throws {}
+        func removeFolderSource(id: String) throws {}
+    }
+
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ppass-picked-notice-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    private func makeApp(queue: PickedQueue, center: StubNotificationCenter, foregroundActive: Bool = true) -> (AppModel, PickedStubEngine) {
+        let fake = FakeBackend.make(.allSafe)
+        let engine = PickedStubEngine(queue: queue, center: center)
+        let backend = Backend(
+            isDemo: true,
+            timeline: fake.timeline,
+            live: fake.live,
+            media: fake.media,
+            pairing: fake.pairing,
+            engine: engine,
+            entitlement: fake.entitlement
+        )
+        let app = AppModel(backend: backend, isForegroundActive: { foregroundActive })
+        return (app, engine)
+    }
+
+    private func batch(
+        total: Int,
+        delivered: Int = 0,
+        existing: Int = 0,
+        failed: Int = 0,
+        interrupted: Bool = false,
+        incompleteFileNames: [String] = [],
+        notifiedBySystem: Bool = false,
+        noticeDismissed: Bool = false
+    ) -> PickedBatchSummary {
+        PickedBatchSummary(
+            total: total,
+            delivered: delivered,
+            alreadyThere: existing,
+            failed: failed,
+            interrupted: interrupted,
+            incompleteFileNames: incompleteFileNames,
+            notifiedBySystem: notifiedBySystem,
+            noticeDismissed: noticeDismissed
+        )
+    }
+
+    // MARK: - HomeProjection 仅保留进行中进度，移除永久失败/中断行
 
     func test_none_means_no_line() {
         XCTAssertNil(HomeProjection.pickedLine(nil))
-        XCTAssertNil(HomeProjection.pickedInterruptedLine(nil))
     }
 
     func test_progress_counts_the_one_in_flight() {
         XCTAssertEqual(HomeProjection.pickedLine(batch(total: 5, delivered: 2)), L.f("picked_progress", 3, 5))
     }
 
-    func test_result_sentences_match_android() {
-        XCTAssertNil(HomeProjection.pickedLine(batch(total: 3, delivered: 3)),
-                     "全部送达后不再显示结果句（#1459）")
-        XCTAssertNil(HomeProjection.pickedLine(batch(total: 3, delivered: 1, existing: 2)),
-                     "全部送达（含电脑上已有）不显示结果句（#1459）")
-        XCTAssertEqual(HomeProjection.pickedLine(batch(total: 3, delivered: 2, failed: 1)),
-                       L.f("picked_result_failed", 1),
-                       "部分送达部分失败时只显示失败句，不再拼送达 N 张（#1459）")
-        XCTAssertEqual(HomeProjection.pickedLine(batch(total: 2, failed: 2)), L.f("picked_result_failed", 2))
+    func test_settled_failed_and_interrupted_batches_never_render_permanent_home_line() {
+        XCTAssertNil(HomeProjection.pickedLine(batch(total: 3, delivered: 3)))
+        XCTAssertNil(HomeProjection.pickedLine(batch(total: 3, delivered: 1, existing: 2)))
+        XCTAssertNil(HomeProjection.pickedLine(batch(total: 3, delivered: 2, failed: 1)),
+                     "结项失败不再永久残留在首页底部")
+        XCTAssertNil(HomeProjection.pickedLine(batch(total: 2, failed: 2)))
+        XCTAssertNil(HomeProjection.pickedLine(batch(total: 12, delivered: 9, interrupted: true)),
+                     "被杀中断不再永久残留在首页底部")
+        XCTAssertNil(HomeProjection.pickedLine(batch(total: 12, delivered: 12, interrupted: true)))
     }
 
-    func test_interrupted_batch_is_not_a_row_value_but_a_hero_line_with_real_numbers() {
-        let b = batch(total: 12, delivered: 9, interrupted: true)
-        XCTAssertNil(HomeProjection.pickedLine(b))
-        XCTAssertEqual(HomeProjection.pickedInterruptedLine(b), L.f("picked_interrupted", 12, 3))
-        XCTAssertNil(HomeProjection.pickedInterruptedLine(batch(total: 12, delivered: 12, interrupted: true)), "全送达就没有要提示的")
+    // MARK: - 后台本地通知 + 点击即清 + 冷启动 pending tap 不丢
+
+    func test_background_authorized_failure_posts_notification_and_tap_dismisses_without_alert() async throws {
+        L.apply(.zh)
+        defer {
+            L.reset()
+            ForegroundNotificationPresenter.shared.resetForTesting()
+        }
+
+        let dir = try makeTempDir()
+        let queue = PickedQueue(directory: dir)
+        let center = StubNotificationCenter(auth: .authorized)
+        let receipt = queue.addBatchCapturingReceipt([
+            (fileName: "/var/tmp/IMG_1001.HEIC", mimeType: "image/heic", payload: DummyPayload()),
+            (fileName: "clip_02.mov", mimeType: "video/quicktime", payload: DummyPayload()),
+            (fileName: "ok.jpg", mimeType: "image/jpeg", payload: DummyPayload()),
+        ])
+        queue.mark(try XCTUnwrap(queue.nextOpen()).id, .failed)
+        queue.mark(try XCTUnwrap(queue.nextOpen()).id, .failed)
+        queue.mark(try XCTUnwrap(queue.nextOpen()).id, .delivered)
+
+        let summary = try XCTUnwrap(queue.summary())
+        let posted = await FailureNotifier.notifyPickedIncompleteIfNeeded(
+            generation: receipt.batchGeneration,
+            summary: summary,
+            isForegroundActive: { false },
+            notifyEnabled: { true },
+            markNotified: { gen in queue.markNotifiedBySystem(ifBatchGeneration: gen) },
+            logger: NoopLogger(),
+            center: center
+        )
+
+        XCTAssertTrue(posted)
+        XCTAssertEqual(center.added.count, 1)
+        let payload = try XCTUnwrap(center.added.first)
+        XCTAssertEqual(payload.identifier, FailureNotifier.pickedIncompleteIdentifier)
+        XCTAssertEqual(payload.userInfo[FailureNotifier.pickedIncompleteKindKey], FailureNotifier.pickedIncompleteKindValue)
+        XCTAssertTrue(payload.body.contains("IMG_1001.HEIC"))
+        XCTAssertTrue(payload.body.contains("clip_02.mov"))
+        XCTAssertFalse(payload.body.contains("/var/tmp/"), "通知文案不得暴露路径")
+        XCTAssertEqual(queue.summary()?.notifiedBySystem, true)
+
+        // 模拟冷启动时序竞态：点击事件在 AppModel 挂载回调前到达，挂载后必须立即消费
+        ForegroundNotificationPresenter.shared.resetForTesting()
+        ForegroundNotificationPresenter.shared.handleNotificationTap(
+            identifier: payload.identifier,
+            userInfo: payload.userInfo
+        )
+
+        let (app, engine) = makeApp(queue: queue, center: center, foregroundActive: true)
+        ForegroundNotificationPresenter.shared.setOnTap { [weak app] identifier, userInfo in
+            app?.handleNotificationTap(identifier: identifier, userInfo: userInfo)
+        }
+
+        XCTAssertEqual(engine.dismissCallCount, 1)
+        XCTAssertEqual(queue.summary()?.noticeDismissed, true)
+        XCTAssertEqual(center.removed, [[FailureNotifier.pickedIncompleteIdentifier]])
+        XCTAssertNil(app.notice, "点击通知进 App 首页干净打开，绝不重复弹框")
+        app.sceneBecameActive()
+        XCTAssertNil(app.notice)
+    }
+
+    func test_notified_by_system_direct_app_open_does_not_show_duplicate_alert() throws {
+        let dir = try makeTempDir()
+        let queue = PickedQueue(directory: dir)
+        let center = StubNotificationCenter(auth: .authorized)
+        queue.addBatch([(fileName: "a.jpg", mimeType: "image/jpeg", payload: DummyPayload())])
+        queue.mark(try XCTUnwrap(queue.nextOpen()).id, .failed)
+        XCTAssertTrue(queue.markNotifiedBySystem())
+
+        let (app, _) = makeApp(queue: queue, center: center, foregroundActive: true)
+        app.sceneBecameActive()
+        XCTAssertNil(app.notice, "系统通知已送达后，用户直接点图标打开 App 不应再弹重复弹窗")
+    }
+
+    // MARK: - 未发通知 / 强杀重开 → 一次性原生弹窗 UserNotice + 永不覆盖紧急 notice
+
+    func test_unauthorized_background_failure_shows_one_time_alert_on_foreground_and_persists_dismissal() async throws {
+        L.apply(.zh)
+        defer { L.reset() }
+
+        let dir = try makeTempDir()
+        let queue = PickedQueue(directory: dir)
+        let center = StubNotificationCenter(auth: .notDetermined)
+        let receipt = queue.addBatchCapturingReceipt([
+            (fileName: "f1.heic", mimeType: "image/heic", payload: DummyPayload()),
+            (fileName: "f2.heic", mimeType: "image/heic", payload: DummyPayload()),
+            (fileName: "f3.heic", mimeType: "image/heic", payload: DummyPayload()),
+            (fileName: "f4.heic", mimeType: "image/heic", payload: DummyPayload()),
+        ])
+        while let next = queue.nextOpen() {
+            queue.mark(next.id, .failed)
+        }
+
+        let posted = await FailureNotifier.notifyPickedIncompleteIfNeeded(
+            generation: receipt.batchGeneration,
+            summary: try XCTUnwrap(queue.summary()),
+            isForegroundActive: { false },
+            notifyEnabled: { true },
+            markNotified: { gen in queue.markNotifiedBySystem(ifBatchGeneration: gen) },
+            logger: NoopLogger(),
+            center: center
+        )
+        XCTAssertFalse(posted, "未授权时静默跳过通知，绝不申请权限")
+        XCTAssertTrue(center.added.isEmpty)
+        XCTAssertEqual(queue.summary()?.notifiedBySystem, false)
+
+        // 后台态不弹窗
+        let (app, engine) = makeApp(queue: queue, center: center, foregroundActive: false)
+        app.refresh()
+        XCTAssertNil(app.notice)
+
+        // 回到前台活跃态弹出一次原生弹窗，含脱敏文件名与超出计数
+        app.isForegroundActive = { true }
+        app.sceneBecameActive()
+        let alert = try XCTUnwrap(app.notice)
+        XCTAssertEqual(alert.kind, .pickedIncomplete)
+        XCTAssertEqual(alert.title, L.s("picked_incomplete_failed_title"))
+        XCTAssertTrue(alert.message.contains("f1.heic"))
+        XCTAssertTrue(alert.message.contains("f2.heic"))
+        XCTAssertTrue(alert.message.contains("f3.heic"))
+        XCTAssertFalse(alert.message.contains("f4.heic"))
+        XCTAssertTrue(alert.message.contains("4"))
+
+        // 点「知道了」永久清除，重启与刷新不再出现
+        app.dismissNotice()
+        XCTAssertNil(app.notice)
+        XCTAssertEqual(engine.dismissCallCount, 1)
+        XCTAssertEqual(queue.summary()?.noticeDismissed, true)
+
+        let relaunchedQueue = PickedQueue(directory: dir)
+        let (relaunchedApp, _) = makeApp(queue: relaunchedQueue, center: center, foregroundActive: true)
+        relaunchedApp.sceneBecameActive()
+        XCTAssertNil(relaunchedApp.notice, "重启后不再重复弹窗")
+    }
+
+    func test_force_killed_interrupted_batch_shows_one_time_alert_without_overwriting_urgent_notice() throws {
+        L.apply(.en)
+        defer { L.reset() }
+
+        let dir = try makeTempDir()
+        let first = PickedQueue(directory: dir)
+        first.addBatch([
+            (fileName: "sent.jpg", mimeType: "image/jpeg", payload: DummyPayload()),
+            (fileName: "cut1.mov", mimeType: "video/quicktime", payload: DummyPayload()),
+            (fileName: "cut2.jpg", mimeType: "image/jpeg", payload: DummyPayload()),
+        ])
+        first.mark(try XCTUnwrap(first.nextOpen()).id, .delivered)
+
+        // 模拟强杀后重开
+        let relaunched = PickedQueue(directory: dir)
+        let center = StubNotificationCenter(auth: .denied)
+        let (app, _) = makeApp(queue: relaunched, center: center, foregroundActive: false)
+
+        // 若已有紧急 notice 在展示，绝不覆盖；等紧急 notice 关闭后再呈现手选中断提示
+        let urgent = UserNotice(message: L.s("setting_save_failed"))
+        app.notice = urgent
+        app.isForegroundActive = { true }
+        app.sceneBecameActive()
+        XCTAssertEqual(app.notice, urgent, "不得覆盖已有紧急弹窗")
+
+        app.dismissNotice()
+        let pickedAlert = try XCTUnwrap(app.notice)
+        XCTAssertEqual(pickedAlert.kind, .pickedIncomplete)
+        XCTAssertEqual(pickedAlert.title, L.s("picked_incomplete_interrupted_title"))
+        XCTAssertTrue(pickedAlert.message.contains("cut1.mov"))
+        XCTAssertTrue(pickedAlert.message.contains("cut2.jpg"))
+
+        app.dismissNotice()
+        XCTAssertNil(app.notice)
+        XCTAssertEqual(relaunched.summary()?.noticeDismissed, true)
+    }
+
+    func test_picked_incomplete_copy_covers_all_four_languages_and_fallback() {
+        let suiteName = "PickedLineTests.i18n.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let failedWithNames = batch(total: 5, delivered: 1, failed: 4, incompleteFileNames: ["a.jpg", "b.mov", "c.heic"])
+        let interruptedNoNames = batch(total: 6, delivered: 4, interrupted: true)
+
+        for lang in [AppLanguage.zh, .en, .de, .ja] {
+            L.apply(lang, defaults: defaults)
+            let failedCopy = FailureNotifier.pickedIncompleteCopy(for: failedWithNames)
+            XCTAssertFalse(failedCopy.title.isEmpty)
+            XCTAssertTrue(failedCopy.body.contains("a.jpg"))
+            XCTAssertTrue(failedCopy.body.contains("b.mov"))
+            XCTAssertTrue(failedCopy.body.contains("c.heic"))
+
+            let interruptedCopy = FailureNotifier.pickedIncompleteCopy(for: interruptedNoNames)
+            XCTAssertFalse(interruptedCopy.title.isEmpty)
+            XCTAssertTrue(interruptedCopy.body.contains("6"))
+            XCTAssertTrue(interruptedCopy.body.contains("2"))
+        }
     }
 }

@@ -121,6 +121,9 @@ final class AppBoot: ObservableObject {
             SavedToGalleryStore.removeLegacyDefaults() // 清理旧版 UserDefaults 去重记录
             BatteryState.shared.start()
             let model = AppModel(backend: live.ports())
+            ForegroundNotificationPresenter.shared.setOnTap { [weak model] identifier, userInfo in
+                model?.handleNotificationTap(identifier: identifier, userInfo: userInfo)
+            }
             live.start()
             target.set(live.backgroundTarget())
             #if DEBUG

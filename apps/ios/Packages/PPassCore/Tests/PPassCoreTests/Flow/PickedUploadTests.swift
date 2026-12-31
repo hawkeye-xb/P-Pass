@@ -583,4 +583,153 @@ final class PickedUploadTests: XCTestCase {
 
         XCTAssertEqual(resolvedIds.get(), ["0001", "0002"], "中止后其余待传项仍保持未解析")
     }
+
+    // MARK: - #2555 文件名脱敏摘要、兼容解码与通知/已读持久化
+
+    func testSanitizeFileNameStripsPathsRejectsIdentifiersAndTruncatesLongNames() {
+        XCTAssertEqual(
+            PickedBatchSummary.sanitizeFileName("/var/mobile/Containers/Data/Application/1234/tmp/IMG_1024.HEIC"),
+            "IMG_1024.HEIC"
+        )
+        XCTAssertEqual(
+            PickedBatchSummary.sanitizeFileName(#"C:\Users\Alice\Photos\clip_01.mov"#),
+            "clip_01.mov"
+        )
+        XCTAssertNil(PickedBatchSummary.sanitizeFileName("A1B2C3D4-E5F6-7890-ABCD-EF1234567890/L0/001"))
+        XCTAssertNil(PickedBatchSummary.sanitizeFileName("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"))
+        XCTAssertNil(PickedBatchSummary.sanitizeFileName("   \n\t  "))
+        XCTAssertNil(PickedBatchSummary.sanitizeFileName(".."))
+
+        let longName = "2026_summer_vacation_switzerland_alps_panorama_final_export.heic"
+        let truncated = PickedBatchSummary.sanitizeFileName(longName)
+        XCTAssertNotNil(truncated)
+        XCTAssertLessThanOrEqual(truncated?.count ?? 999, PickedBatchSummary.maxSampleFileNameLength)
+        XCTAssertTrue(truncated?.hasSuffix(".heic") == true, "截断应保留扩展名")
+        XCTAssertTrue(truncated?.contains("…") == true)
+    }
+
+    func testFailedBatchRecordsAtMostThreeSanitizedFileNamesAndFiresSettledCallback() throws {
+        let dir = TempDir()
+        let q = PickedQueue(directory: dir.url)
+        let settledEvents = Locked<[(UInt64, PickedBatchSummary)]>([])
+        q.setOnBatchSettled { gen, summary in
+            settledEvents.update { $0.append((gen, summary)) }
+        }
+
+        let receipt = q.addBatchCapturingReceipt([
+            (fileName: "/private/var/tmp/A1B2C3D4-E5F6-7890-ABCD-EF1234567890/L0/001", mimeType: "image/jpeg", payload: Stub()),
+            (fileName: "/private/var/tmp/photo1.heic", mimeType: "image/heic", payload: Stub()),
+            (fileName: "photo2.jpg", mimeType: "image/jpeg", payload: Stub()),
+            (fileName: "photo2.jpg", mimeType: "image/jpeg", payload: Stub()),
+            (fileName: "video3.mov", mimeType: "video/quicktime", payload: Stub()),
+            (fileName: "photo4.jpg", mimeType: "image/jpeg", payload: Stub()),
+        ])
+
+        while let next = q.nextOpen() {
+            q.mark(next.id, .failed)
+        }
+
+        let summary = try XCTUnwrap(q.summary())
+        XCTAssertEqual(summary.failed, 6)
+        XCTAssertTrue(summary.isSettled)
+        XCTAssertTrue(summary.hasIncompleteNotice)
+        XCTAssertTrue(summary.needsUserAlert)
+        XCTAssertEqual(summary.incompleteFileNames, ["photo1.heic", "photo2.jpg", "video3.mov"], "去重、过滤 localIdentifier 且最多保留 3 个短文件名")
+        XCTAssertEqual(settledEvents.get().count, 1)
+        XCTAssertEqual(settledEvents.get().first?.0, receipt.batchGeneration)
+        XCTAssertEqual(settledEvents.get().first?.1, summary)
+
+        // 重启后摘要保留且仍未关闭
+        let reloaded = PickedQueue(directory: dir.url)
+        XCTAssertEqual(reloaded.summary(), summary)
+    }
+
+    func testLegacyPickedBatchJsonDecodesWithBackwardCompatibleDefaults() throws {
+        let dir = TempDir()
+        let legacyJSON = """
+        {
+          "nextId": 13,
+          "batch": {
+            "total": 12,
+            "delivered": 9,
+            "alreadyThere": 0,
+            "failed": 0,
+            "interrupted": false
+          }
+        }
+        """
+        let fileURL = dir.url.appendingPathComponent(PickedQueue.fileName)
+        try Data(legacyJSON.utf8).write(to: fileURL)
+
+        let q = PickedQueue(directory: dir.url)
+        let summary = try XCTUnwrap(q.summary())
+        XCTAssertTrue(summary.interrupted)
+        XCTAssertEqual(summary.total, 12)
+        XCTAssertEqual(summary.notReached, 3)
+        XCTAssertEqual(summary.incompleteFileNames, [])
+        XCTAssertFalse(summary.notifiedBySystem)
+        XCTAssertFalse(summary.noticeDismissed)
+        XCTAssertTrue(summary.needsUserAlert)
+    }
+
+    func testMarkNotifiedBySystemAndDismissNoticePersistAndResetOnNewBatch() throws {
+        let dir = TempDir()
+        let q = PickedQueue(directory: dir.url)
+        let receipt = q.addBatchCapturingReceipt([
+            (fileName: "fail1.jpg", mimeType: "image/jpeg", payload: Stub()),
+        ])
+        q.mark(try XCTUnwrap(q.nextOpen()).id, .failed)
+
+        XCTAssertTrue(try XCTUnwrap(q.summary()).needsUserAlert)
+        XCTAssertFalse(q.markNotifiedBySystem(ifBatchGeneration: receipt.batchGeneration + 1), "错代次不得误标")
+        XCTAssertTrue(q.markNotifiedBySystem(ifBatchGeneration: receipt.batchGeneration))
+        XCTAssertFalse(q.markNotifiedBySystem(ifBatchGeneration: receipt.batchGeneration), "已标过不重复返回 true")
+
+        let afterNotify = try XCTUnwrap(PickedQueue(directory: dir.url).summary())
+        XCTAssertTrue(afterNotify.notifiedBySystem)
+        XCTAssertFalse(afterNotify.noticeDismissed)
+        XCTAssertFalse(afterNotify.needsUserAlert, "已通过系统通知送达后不再弹出重复弹窗")
+
+        q.dismissNotice()
+        let afterDismiss = try XCTUnwrap(PickedQueue(directory: dir.url).summary())
+        XCTAssertTrue(afterDismiss.noticeDismissed)
+        XCTAssertFalse(afterDismiss.needsUserAlert)
+
+        // 新开批次自然重置通知与关闭标记
+        q.addBatch([(fileName: "fresh.jpg", mimeType: "image/jpeg", payload: Stub())])
+        let fresh = try XCTUnwrap(q.summary())
+        XCTAssertFalse(fresh.notifiedBySystem)
+        XCTAssertFalse(fresh.noticeDismissed)
+        XCTAssertEqual(fresh.incompleteFileNames, [])
+    }
+
+    func testKilledProcessPreservesFailedAndRemainingFileNamesAcrossRestart() throws {
+        let dir = TempDir()
+        let first = PickedQueue(directory: dir.url)
+        first.addBatch([
+            (fileName: "done.jpg", mimeType: "image/jpeg", payload: Stub()),
+            (fileName: "broken.heic", mimeType: "image/heic", payload: Stub()),
+            (fileName: "/tmp/secret/pending1.mov", mimeType: "video/quicktime", payload: Stub()),
+            (fileName: "pending2.jpg", mimeType: "image/jpeg", payload: Stub()),
+            (fileName: "pending3.jpg", mimeType: "image/jpeg", payload: Stub()),
+        ])
+        first.mark(try XCTUnwrap(first.nextOpen()).id, .delivered)
+        first.mark(try XCTUnwrap(first.nextOpen()).id, .failed)
+        // 剩余 3 项未传完时进程被杀
+        let relaunched = PickedQueue(directory: dir.url)
+        let s = try XCTUnwrap(relaunched.summary())
+        XCTAssertTrue(s.interrupted)
+        XCTAssertEqual(s.notReached, 4)
+        XCTAssertEqual(s.incompleteFileNames, ["broken.heic", "pending1.mov", "pending2.jpg"])
+        XCTAssertTrue(s.needsUserAlert)
+
+        // 用户点「知道了」关闭后，再次重启不再弹
+        relaunched.dismissNotice()
+        let relaunchedAgain = PickedQueue(directory: dir.url)
+        let s2 = try XCTUnwrap(relaunchedAgain.summary())
+        XCTAssertTrue(s2.interrupted)
+        XCTAssertTrue(s2.noticeDismissed)
+        XCTAssertFalse(s2.needsUserAlert)
+        XCTAssertEqual(s2.incompleteFileNames, ["broken.heic", "pending1.mov", "pending2.jpg"])
+    }
 }
