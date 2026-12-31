@@ -214,6 +214,8 @@ public actor FlowEngine {
 
     private var cycleTask: Task<Void, Never>?
     private var cycleActive = false
+    /// 仅在 `probe.probe()` 阶段记录可取消的在途探活任务；进入 `lease.acquire()` 与传输循环后必为 nil。
+    private var inFlightProbe: (id: UUID, task: Task<ProbeResult, Never>, interruptedByNetworkChange: Bool)?
     private var pendingTriggers: [TriggerReason] = []
     private var pendingHandoffPickedBatches: Set<UInt64> = []
     private var pendingHasUnconstrainedTrigger = false
@@ -961,13 +963,20 @@ public actor FlowEngine {
     }
 
     /// 网络变化：正在跑且仅 Wi‑Fi 已不满足 → 停循环、登记约束唤醒；否则当作一次触发。
+    /// 若当前正阻塞在旧连接的 `probe.probe()` 上，入队 `.networkChange` 并立即取消在途探活以在新网络重探。
     public func onNetworkChanged() async {
         if cycleActive, waitReasonOf(conditions(), userPresent: false) == .wifi {
             log("network changed: WIFI no longer satisfied, stopping the loop")
             await stopCycle(.wifi)
             return
         }
-        await trigger(.networkChange)
+        let started = await trigger(.networkChange)
+        if !started, var activeProbe = inFlightProbe {
+            log("network changed while probe is in flight: cancelling stale probe to re-probe on the new path")
+            activeProbe.interruptedByNetworkChange = true
+            inFlightProbe = activeProbe
+            activeProbe.task.cancel()
+        }
     }
 
     /// 无任何可用网络时立即将当前在飞项判为路径失败并停循环。
@@ -1130,6 +1139,7 @@ public actor FlowEngine {
             syncCooldownWake()
         }
         let userPresent = reasons.contains { $0.userPresent }
+            || (reasons.contains(.networkChange) && (isForeground() || lease.allowsPickedInBackground))
         let reconcile = reasons.contains { $0.reconcile }
         let names = reasons.map(\.rawValue)
         setStatus(LoopStatus(phase: .checking))
@@ -1186,8 +1196,10 @@ public actor FlowEngine {
             if !hasFutureCooldown { recovered("nothing left to transfer") }
             return settle(nil)
         }
-        let reach = await probe.probe()
-        try Task.checkCancellation()
+        guard let reach = try await runProbe() else {
+            log("cycle \(names): probe interrupted by network change; re-running with queued trigger")
+            return
+        }
         switch reach {
         case .unreachable:
             log("cycle \(names): desktop unreachable, scheduling probes; no lease, no attempt counted")
@@ -1257,6 +1269,32 @@ public actor FlowEngine {
             setStatus(LoopStatus(phase: .idle))
         }
         if exit == nil && !control.paused() && pendingStopReason == nil { recovered("round finished") }
+    }
+
+    /// 仅包装 `probe.probe()` 阶段：供 `onNetworkChanged()` 及时打断卡在旧死连接上的 20s 探活，绝不触碰租约与传输循环。
+    private func runProbe() async throws -> ProbeResult? {
+        try Task.checkCancellation()
+        let id = UUID()
+        let probePort = self.probe
+        let task = Task<ProbeResult, Never> {
+            await probePort.probe()
+        }
+        inFlightProbe = (id: id, task: task, interruptedByNetworkChange: false)
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        let interrupted: Bool
+        if let current = inFlightProbe, current.id == id {
+            interrupted = current.interruptedByNetworkChange
+            inFlightProbe = nil
+        } else {
+            interrupted = false
+        }
+        try Task.checkCancellation()
+        if interrupted { return nil }
+        return result
     }
 
     /// 关闭轮次；若本轮一张未碰则不发送终态。

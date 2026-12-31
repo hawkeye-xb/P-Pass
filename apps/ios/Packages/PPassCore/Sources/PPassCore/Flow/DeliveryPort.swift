@@ -169,9 +169,114 @@ func taskSleepMs(_ ms: Int64) async throws {
     try await Task.sleep(nanoseconds: UInt64(max(0, ms)) * 1_000_000)
 }
 
-/// 只有界地等一个异步操作：操作本身跑在不继承取消的非结构化 Task 里（调用方已被取消时也照样发出去），
-/// 超时就不等了（操作自己跑完或失败）。返回 nil = 超时。
-func boundedWait<T: Sendable>(_ timeoutMs: Int64, sleep: @escaping @Sendable (Int64) async throws -> Void, _ op: @escaping @Sendable () async throws -> T) async -> Result<T, Error>? {
+private final class BoundedWaitState<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Result<T, Error>?, Never>?
+    private var settled = false
+    private var cancelled = false
+    private var opTask: Task<Void, Never>?
+    private var sleepTask: Task<Void, Never>?
+
+    func attach(
+        cont: CheckedContinuation<Result<T, Error>?, Never>,
+        makeOpTask: () -> Task<Void, Never>,
+        makeSleepTask: () -> Task<Void, Never>
+    ) {
+        lock.lock()
+        if settled || cancelled {
+            settled = true
+            lock.unlock()
+            cont.resume(returning: nil)
+            return
+        }
+        self.cont = cont
+        opTask = makeOpTask()
+        sleepTask = makeSleepTask()
+        lock.unlock()
+    }
+
+    func finish(_ result: Result<T, Error>?) {
+        lock.lock()
+        guard !settled else { lock.unlock(); return }
+        settled = true
+        let c = cont
+        cont = nil
+        let op = opTask
+        let sl = sleepTask
+        opTask = nil
+        sleepTask = nil
+        lock.unlock()
+        op?.cancel()
+        sl?.cancel()
+        c?.resume(returning: result)
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        if settled {
+            let op = opTask
+            let sl = sleepTask
+            opTask = nil
+            sleepTask = nil
+            lock.unlock()
+            op?.cancel()
+            sl?.cancel()
+            return
+        }
+        settled = true
+        let c = cont
+        cont = nil
+        let op = opTask
+        let sl = sleepTask
+        opTask = nil
+        sleepTask = nil
+        lock.unlock()
+        op?.cancel()
+        sl?.cancel()
+        c?.resume(returning: nil)
+    }
+}
+
+/// 只有界地等一个异步操作：默认（`cancelOnTaskCancellation == false`）操作跑在不继承取消的非结构化 Task 里
+/// （供取消收尾期的控制面调用，调用方已被取消时也照样发出去）；当 `cancelOnTaskCancellation == true` 时，
+/// 外层 Task 被取消会立即取消在途操作与超时睡眠并返回 nil（供探活与前台心跳及时打断旧死连接）。
+func boundedWait<T: Sendable>(
+    _ timeoutMs: Int64,
+    sleep: @escaping @Sendable (Int64) async throws -> Void,
+    cancelOnTaskCancellation: Bool = false,
+    _ op: @escaping @Sendable () async throws -> T
+) async -> Result<T, Error>? {
+    if cancelOnTaskCancellation {
+        if Task.isCancelled { return nil }
+        let state = BoundedWaitState<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Result<T, Error>?, Never>) in
+                state.attach(
+                    cont: cont,
+                    makeOpTask: {
+                        Task {
+                            let result: Result<T, Error>
+                            do { result = .success(try await op()) } catch { result = .failure(error) }
+                            state.finish(result)
+                        }
+                    },
+                    makeSleepTask: {
+                        Task {
+                            do {
+                                try await sleep(timeoutMs)
+                                state.finish(nil)
+                            } catch {
+                                if !Task.isCancelled { state.finish(nil) }
+                            }
+                        }
+                    }
+                )
+            }
+        } onCancel: {
+            state.cancel()
+        }
+    }
     let once = OnceFlag()
     return await withCheckedContinuation { (cont: CheckedContinuation<Result<T, Error>?, Never>) in
         Task {
@@ -670,7 +775,7 @@ public struct ControlPlaneProbe: DesktopProbe {
 
     public func probe() async -> ProbeResult {
         guard let pairingId = currentPairingId() else { return .pairingLost }
-        let result = await boundedWait(timeoutMs, sleep: sleep) { [desktop] in try await desktop.hello() }
+        let result = await boundedWait(timeoutMs, sleep: sleep, cancelOnTaskCancellation: true) { [desktop] in try await desktop.hello() }
         switch result {
         case nil:
             logger.log("Flow probe result=unreachable:probe_timeout_\(timeoutMs)ms")

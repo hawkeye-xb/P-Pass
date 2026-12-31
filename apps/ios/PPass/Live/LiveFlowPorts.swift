@@ -383,6 +383,7 @@ struct PrewarmingProbe: DesktopProbe {
     let logger: CoreLogger
 
     func probe() async -> ProbeResult {
+        if Task.isCancelled { return .unreachable }
         let started = Date()
         do {
             try await provider.run { try $0.prewarm() }
@@ -390,6 +391,7 @@ struct PrewarmingProbe: DesktopProbe {
         } catch {
             logger.log("provider prewarm failed; serve binds instead: \(error)")
         }
+        if Task.isCancelled { return .unreachable }
         return await inner.probe()
     }
 }
