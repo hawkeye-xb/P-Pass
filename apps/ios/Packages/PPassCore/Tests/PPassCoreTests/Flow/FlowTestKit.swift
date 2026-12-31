@@ -410,6 +410,8 @@ final class FakeLease: ExecutionLease, @unchecked Sendable {
     let updates = Locked<[LoopStatus]>([])
     let photosOnlyFlag = Locked(false)
     var photosOnly: Bool { photosOnlyFlag.get() }
+    let allowsPickedInBackgroundFlag = Locked(false)
+    var allowsPickedInBackground: Bool { allowsPickedInBackgroundFlag.get() }
 
     func acquire() async -> Bool {
         acquires.update { $0 += 1 }
@@ -536,13 +538,15 @@ final class Rig: @unchecked Sendable {
 
     /// 非 nil 时引擎用它（真实的 FlowDeliveryPort）而不是 [delivery] 这个假端口。
     let portOverride: ItemDelivery?
+    let probeOverride: DesktopProbe?
     let leaseOverride: ExecutionLease?
     let schedulerOverride: WakeScheduler?
     /// 引擎看到的媒体源（默认直接用 [media]）。
     private(set) var source: MediaSource!
 
-    init(_ name: String = #function, cursors: Bool = true, openRound: String? = nil, control: FlowControl? = nil, directory: TempDir? = nil, port: ItemDelivery? = nil, lease: ExecutionLease? = nil, scheduler: WakeScheduler? = nil, source: ((FakeMedia) -> MediaSource)? = nil) throws {
+    init(_ name: String = #function, cursors: Bool = true, openRound: String? = nil, control: FlowControl? = nil, directory: TempDir? = nil, port: ItemDelivery? = nil, probe: DesktopProbe? = nil, lease: ExecutionLease? = nil, scheduler: WakeScheduler? = nil, source: ((FakeMedia) -> MediaSource)? = nil) throws {
         portOverride = port
+        probeOverride = probe
         leaseOverride = lease
         schedulerOverride = scheduler
         dir = directory ?? TempDir(name)
@@ -567,7 +571,7 @@ final class Rig: @unchecked Sendable {
 
     func makeEngine() -> FlowEngine {
         FlowEngine(
-            store: store, media: source, importer: importer, delivery: portOverride ?? delivery, probe: probe, presence: presence,
+            store: store, media: source, importer: importer, delivery: portOverride ?? delivery, probe: probeOverride ?? probe, presence: presence,
             lease: leaseOverride ?? lease, scheduler: schedulerOverride ?? scheduler, control: control,
             conditions: { [conditions, conditionsHook] in (try? conditionsHook.get()?()) ?? conditions.get() },
             inScope: { [media] in media.isInScope($0) },

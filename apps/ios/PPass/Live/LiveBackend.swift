@@ -606,7 +606,8 @@ final class LiveBackend: @unchecked Sendable {
                 loss.record(pairingId: pairingId, failure: failure)
                 await model.triggerEngineRefresh()
             },
-            logger: logger)
+            logger: logger,
+            isWaitingForDesktop: { [control = self.control] in control.waitReason() == .desktopUnreachable })
         let engine = self.engine
         let change = ForegroundMediaChange(isForeground: { window.isAppActive }, recount: { await model.triggerMediaRefresh() },
                                            trigger: { _ = await engine.trigger($0) }, logger: logger)
@@ -720,6 +721,7 @@ final class LiveBackend: @unchecked Sendable {
     func networkPathChanged(_ update: NetworkPathTracker.Update) {
         let provider = self.provider, engine = self.engine
         if update.action == .changed {
+            heartbeat.onNetworkChanged()
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .ppassNetworkPathChanged, object: nil)
             }
@@ -2112,14 +2114,59 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 }
 
+struct NetworkPathSnapshot: Equatable, Sendable {
+    var satisfied: Bool
+    var expensive: Bool
+    var constrained: Bool
+    var supportsIPv4: Bool
+    var supportsIPv6: Bool
+    var interfaces: [String]
+    var gateways: [String]
+
+    init(
+        satisfied: Bool,
+        expensive: Bool,
+        constrained: Bool = false,
+        supportsIPv4: Bool = true,
+        supportsIPv6: Bool = false,
+        interfaces: [String] = [],
+        gateways: [String] = []
+    ) {
+        self.satisfied = satisfied
+        self.expensive = expensive
+        self.constrained = constrained
+        self.supportsIPv4 = supportsIPv4
+        self.supportsIPv6 = supportsIPv6
+        self.interfaces = interfaces
+        self.gateways = gateways
+    }
+
+    init(_ path: NWPath) {
+        self.init(
+            satisfied: path.status == .satisfied,
+            expensive: path.isExpensive,
+            constrained: path.isConstrained,
+            supportsIPv4: path.supportsIPv4,
+            supportsIPv6: path.supportsIPv6,
+            interfaces: path.availableInterfaces.map(\.name),
+            gateways: path.gateways.map(\.debugDescription).sorted()
+        )
+    }
+
+    var signature: String {
+        let sortedGateways = gateways.sorted().joined(separator: ",")
+        return "\(satisfied)|\(expensive)|\(constrained)|\(supportsIPv4)|\(supportsIPv6)|\(interfaces.joined(separator: ","))|\(sortedGateways)"
+    }
+}
+
 protocol NetworkPathSource: AnyObject {
-    func start(_ handler: @escaping @Sendable (_ satisfied: Bool, _ expensive: Bool, _ interfaces: [String]) -> Void)
+    func start(_ handler: @escaping @Sendable (NetworkPathSnapshot) -> Void)
 }
 
 final class NWPathSource: NetworkPathSource {
     private let monitor = NWPathMonitor()
-    func start(_ handler: @escaping @Sendable (Bool, Bool, [String]) -> Void) {
-        monitor.pathUpdateHandler = { handler($0.status == .satisfied, $0.isExpensive, $0.availableInterfaces.map(\.name)) }
+    func start(_ handler: @escaping @Sendable (NetworkPathSnapshot) -> Void) {
+        monitor.pathUpdateHandler = { handler(NetworkPathSnapshot($0)) }
         monitor.start(queue: DispatchQueue(label: "ppass.network"))
     }
 }
@@ -2133,11 +2180,11 @@ final class NetworkState: @unchecked Sendable {
 
     init(source: NetworkPathSource = NWPathSource()) {
         self.source = source
-        source.start { [weak self] satisfied, expensive, interfaces in
+        source.start { [weak self] snapshot in
             guard let self else { return }
             self.lock.lock()
-            self.expensive = expensive
-            let update = self.tracker.update(satisfied: satisfied, signature: "\(satisfied)|\(expensive)|\(interfaces.joined(separator: ","))")
+            self.expensive = snapshot.expensive
+            let update = self.tracker.update(satisfied: snapshot.satisfied, signature: snapshot.signature)
             self.lock.unlock()
             self.onUpdate?(update)
         }

@@ -986,4 +986,160 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(cycleCount.get(), 2, "join 结束后检测到已恢复可写与 pendingTriggers，必须重启新循环消费")
         XCTAssertEqual(try rig.state(1), .confirmed, "新循环必须把照片真正传完确认")
     }
+
+    // MARK: #2553：前后台分清的切网放行 & 切网打断挂在旧连接上的探活
+
+    /// 前台（或持有持续后台窗口）收到 onNetworkChanged() 时，即使后台自动备份关闭或低电量，只要满足仅 Wi-Fi 就必须放行续传；
+    /// 同时仅 Wi-Fi 条件依然强制生效；纯后台（非前台且无持续后台窗口）仍严格拦截后台关闭与低电量。
+    func test2553NetworkChangeRespectsForegroundVsBackgroundConditions() async throws {
+        // 1. 前台 + autoBackupEnabled=false + batteryLow=true + onUnmetered=true → 放行
+        do {
+            let rig = try Rig(#function + "_fg_allowed")
+            rig.photo(1, generation: 1)
+            rig.foreground.set(true)
+            rig.conditions.set(Conditions(paired: true, autoBackupEnabled: false, wifiOnly: true, onUnmetered: true, batteryLow: true))
+            await rig.start()
+            await rig.engine.onNetworkChanged()
+            await rig.engine.awaitIdle()
+            XCTAssertEqual(try rig.state(1), .confirmed, "前台切网恢复必须忽略后台开关与低电量限制")
+            XCTAssertNil(rig.fakeControl!.wait)
+        }
+
+        // 2. 前台 + wifiOnly=true + onUnmetered=false → 依然受仅 Wi-Fi 拦截
+        do {
+            let rig = try Rig(#function + "_fg_wifi_blocked")
+            rig.photo(1, generation: 1)
+            rig.foreground.set(true)
+            rig.conditions.set(Conditions(paired: true, autoBackupEnabled: false, wifiOnly: true, onUnmetered: false, batteryLow: true))
+            await rig.start()
+            await rig.engine.onNetworkChanged()
+            await rig.engine.awaitIdle()
+            XCTAssertEqual(rig.fakeControl!.wait, .wifi, "前台切网仍须遵守仅 Wi-Fi")
+            XCTAssertEqual(rig.delivery.requests.get().count, 0)
+        }
+
+        // 3. 后台但持有持续后台窗口（allowsPickedInBackground == true）→ 同样按人在场放行
+        do {
+            let rig = try Rig(#function + "_continued_bg_allowed")
+            rig.photo(1, generation: 1)
+            rig.foreground.set(false)
+            rig.lease.allowsPickedInBackgroundFlag.set(true)
+            rig.conditions.set(Conditions(paired: true, autoBackupEnabled: false, wifiOnly: true, onUnmetered: true, batteryLow: true))
+            await rig.start()
+            await rig.engine.onNetworkChanged()
+            await rig.engine.awaitIdle()
+            XCTAssertEqual(try rig.state(1), .confirmed, "持续后台窗口内切网恢复应按人在场放行")
+        }
+
+        // 4. 纯后台 + autoBackupEnabled=false → 必须拦截（.disabled）
+        do {
+            let rig = try Rig(#function + "_pure_bg_disabled")
+            rig.photo(1, generation: 1)
+            rig.foreground.set(false)
+            rig.lease.allowsPickedInBackgroundFlag.set(false)
+            rig.conditions.set(Conditions(paired: true, autoBackupEnabled: false, wifiOnly: true, onUnmetered: true, batteryLow: false))
+            await rig.start()
+            await rig.engine.onNetworkChanged()
+            await rig.engine.awaitIdle()
+            XCTAssertEqual(rig.fakeControl!.wait, .disabled, "纯后台切网必须继续遵守 autoBackupEnabled")
+            XCTAssertEqual(rig.delivery.requests.get().count, 0)
+        }
+
+        // 5. 纯后台 + batteryLow=true → 必须拦截（.battery）
+        do {
+            let rig = try Rig(#function + "_pure_bg_battery")
+            rig.photo(1, generation: 1)
+            rig.foreground.set(false)
+            rig.lease.allowsPickedInBackgroundFlag.set(false)
+            rig.conditions.set(Conditions(paired: true, autoBackupEnabled: true, wifiOnly: true, onUnmetered: true, batteryLow: true))
+            await rig.start()
+            await rig.engine.onNetworkChanged()
+            await rig.engine.awaitIdle()
+            XCTAssertEqual(rig.fakeControl!.wait, .battery, "纯后台切网必须继续遵守低电量拦截")
+            XCTAssertEqual(rig.delivery.requests.get().count, 0)
+        }
+    }
+
+    /// 阻塞在 20 秒 ControlPlaneProbe.probe() 旧死连接上时，onNetworkChanged() 立即打断旧探活并用新网络重探成功，
+    /// 不等待 20s 超时、不误置 paused、不计失败次数，也不打断已经进入传输循环的在飞传输。
+    func test2553NetworkChangeCancelsInFlightProbeAndReprobesImmediately() async throws {
+        let sleeper = ManualSleeper()
+        let desktop = FakeDesktop()
+        desktop.helloHang.set(true)
+        let probe = ControlPlaneProbe(
+            currentPairingId: { "e1" },
+            desktop: desktop,
+            logger: RecordingLogger(),
+            pairingLoss: PairingLoss(),
+            timeoutMs: 20_000,
+            sleep: { try await sleeper.sleep($0) }
+        )
+        let rig = try Rig(#function, probe: probe)
+        rig.photo(1, generation: 1)
+        rig.foreground.set(true)
+        rig.conditions.set(Conditions(paired: true, autoBackupEnabled: false, wifiOnly: true, onUnmetered: true, batteryLow: false))
+        await rig.start()
+
+        await rig.engine.trigger(.userContinue)
+        await eventually("旧探活已卡在 20s hello", timeout: 2.0) {
+            desktop.helloCalls.get() == 1 && sleeper.pending(ms: 20_000) == 1
+        }
+        guard desktop.helloCalls.get() == 1 && sleeper.pending(ms: 20_000) == 1 else {
+            desktop.releaseHello()
+            sleeper.advance(20_000)
+            return
+        }
+
+        // 新网络已通：后续 hello 立即成功；此时绝不拨动 20s 虚拟时钟，直接切网触发 onNetworkChanged()。
+        desktop.helloHang.set(false)
+        defer {
+            desktop.releaseHello()
+            sleeper.advance(20_000)
+        }
+        await rig.engine.onNetworkChanged()
+        await eventually("旧 20s 探活必须被打断并立刻用新网络重探第 2 次", timeout: 2.0) {
+            desktop.helloCalls.get() == 2 && sleeper.pending(ms: 20_000) == 0
+        }
+        guard desktop.helloCalls.get() == 2 && sleeper.pending(ms: 20_000) == 0 else {
+            return
+        }
+        await eventually("新网络重探后引擎回到空闲", timeout: 2.0) {
+            await rig.engine.view.state != .running
+        }
+        guard await rig.engine.view.state != .running else {
+            return
+        }
+        await rig.engine.awaitIdle()
+
+        XCTAssertEqual(desktop.helloCalls.get(), 2, "旧 20s 探活必须被打断并立刻用新网络重探第 2 次")
+        XCTAssertEqual(sleeper.pending(ms: 20_000), 0, "旧探活的 20s 超时等待不得泄漏")
+        XCTAssertEqual(try rig.state(1), .confirmed, "新探活成功后立即完成传输")
+        XCTAssertEqual(try rig.current(1)?.attempts, 0, "打断探活绝不计单张失败次数")
+        XCTAssertFalse(rig.fakeControl!.pausedFlag, "打断探活绝不误置 paused")
+        XCTAssertNil(rig.fakeControl!.wait, "恢复成功后不滞留等待态")
+        XCTAssertEqual(rig.scheduler.unreachableProbes.get(), 0, "被打断的旧探活不得误消费退避探测梯")
+    }
+
+    /// 一旦离开 probe 阶段进入传输循环，wifi 仍满足时的 onNetworkChanged() 不得取消在飞传输。
+    func test2553NetworkChangeDuringActiveTransferDoesNotCancelDelivery() async throws {
+        let rig = try Rig(#function)
+        rig.photo(1, generation: 1)
+        rig.conditions.set(Conditions(wifiOnly: true, onUnmetered: true))
+        await rig.start()
+        rig.delivery.hold.set(true)
+        defer { rig.delivery.hold.set(false) }
+        await rig.engine.trigger(.appForeground)
+        await eventually("已进入传输循环", timeout: 2.0) { rig.delivery.requests.get().count == 1 }
+        guard rig.delivery.requests.get().count == 1 else { return }
+
+        await rig.engine.onNetworkChanged()
+        XCTAssertTrue(rig.delivery.cancelled.get().isEmpty, "传输阶段切网（仍满足 Wi-Fi）不得取消在飞交付")
+
+        rig.delivery.hold.set(false)
+        await eventually("传输完成后引擎回到空闲", timeout: 2.0) { await rig.engine.view.state != .running }
+        guard await rig.engine.view.state != .running else { return }
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(try rig.state(1), .confirmed)
+        XCTAssertTrue(rig.delivery.cancelled.get().isEmpty)
+    }
 }
